@@ -54,7 +54,7 @@ test("commands to copy start the copy that prints them", async () => {
   // A copy of the repository, whatever its folder is called
   assert.equal(startCommand("/home/me/frondframe/dist/cli.js", "/home/me/frondframe/dist/cli.js"), "node /home/me/frondframe/dist/cli.js");
   assert.equal(serverLine("/Users/me/My tools/frondframe/dist/cli.js"), 'node "/Users/me/My tools/frondframe/dist/cli.js" mcp');
-  assert.equal(serverLine("C:\\Users\\me\\frondframe\\dist\\cli.js"), "node C:\\Users\\me\\frondframe\\dist\\cli.js mcp");
+  assert.equal(serverLine("C:\\Users\\me\\frondframe\\dist\\cli.js"), 'node "C:\\Users\\me\\frondframe\\dist\\cli.js" mcp');
   assert.match(updateAdvice(path.join(ROOT, "dist", "cli.js")), /git pull and npm ci in/);
   // After npm link or npm install --global, frondframe is a command of its own.
   assert.equal(startCommand("/home/me/frondframe/dist/cli.js", "/usr/local/bin/frondframe"), "frondframe");

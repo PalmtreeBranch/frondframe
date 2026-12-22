@@ -7,7 +7,8 @@ const CLI = fileURLToPath(new URL("./cli.js", import.meta.url));
 /** Put there by npm. Everything else is a copy of the repository. */
 const byNpm = (file: string): boolean => /[\\/]node_modules[\\/]/.test(file);
 
-const quoted = (word: string): string => (/^[\w./\\:@~+-]+$/.test(word) ? word : `"${word}"`);
+/** In quotes, a Windows path also survives Git Bash, which takes a bare backslash for something else. */
+const quoted = (word: string): string => (/^[\w./:@~+-]+$/.test(word) ? word : `"${word}"`);
 
 /** What to type to start this copy again. `ran` is the file that was started, which is a link when `frondframe` is a command. */
 export const startCommand = (cli = CLI, ran = process.argv[1] ?? ""): string => {
