@@ -37,6 +37,16 @@ test("words that a person wrote survive a change of something else", () => {
   assert.equal(mergePlan(mine, { screens: [{ screen: 1, tone: "deep" }] }, { noText: true }).screens[0]!.headline, "");
 });
 
+test("a model that cannot see the screenshots may take an enlarged part away, but not move it", () => {
+  const lines: Array<[number, number]> = [[12, 13.4], [52.1, 54]];
+  const measured = normalizePlan({ ...PLAN, screens: [{ ...PLAN.screens[0], focus: { ...PLAN.screens[0]!.focus, radius: 5, lines } }] }, 1);
+  assert.deepEqual(measured.screens[0]!.focus!.lines, lines);
+  assert.doesNotMatch(revisePrompt({ request: "Make it calmer", plan: measured, device: "iphone", canvasWidth: W, canvasHeight: H }).user, /"lines"/);
+  const answer = (focus: unknown) => mergePlan(measured, readRevision({ changes: { screens: [{ screen: 1, tone: "deep", focus }] } }, 1)!.changes).screens[0]!;
+  assert.deepEqual(answer({ label: "Card", x: 5, y: 60, width: 90, height: 30 }), { ...measured.screens[0], tone: "deep" });
+  assert.deepEqual([answer(null).focus, answer(null).layout, answer(null).tone], [null, "hero", "deep"]);
+});
+
 test("text colors that a person picked stay until their background changes", () => {
   const mine: SetPlan = { ...plan, palette: { ...plan.palette, paper: "#ffffff", ink: "#d04040", deep: "#123020", onDeep: "#7fb08f" } };
   assert.deepEqual(mergePlan(mine, { palette: { accent: "#3355ff" }, type: { align: "left" } }).palette, { ...mine.palette, accent: "#3355ff" });

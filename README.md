@@ -247,7 +247,7 @@ A few wishes are switches, because they have to hold on every screen: show the w
 | `layout` | `hero`, `full`, `flip`, `lift`, `tilt` or `statement`, see `frondframe layouts` |
 | `tone` | The background of a screen: `paper`, `deep` or `accent` |
 | `frame` | The device: `black` or `silver` |
-| `focus` | The part of the screenshot that `lift` enlarges, in percent. It is moved to the nearest edges of the interface, so a rough guess will do. |
+| `focus` | The part of the screenshot that `lift` enlarges, in percent. It is moved to the nearest edges of the interface, so a rough guess will do. The enlarged part covers whole lines of the screen below it, never half a word. |
 
 Change something, run `frondframe render` with the name of the folder, and look in `screens`.
 

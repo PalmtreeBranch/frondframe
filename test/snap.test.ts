@@ -29,6 +29,43 @@ test("a rough box snaps to the card, with its corners", () => {
   }
 });
 
+test("the words around a card are measured, its sides and pictures are not", () => {
+  const photo = Array.from({ length: 120 }, (_, row) => ({ x: 300, y: 560 + row, w: 6 + (row % 3) * 4, h: 1, color: [90, 20, 20] as [number, number, number] }));
+  const lines = snapRegion(paint(W, H, [242, 242, 247], [...words(30, 200, 20), { ...card, color: [255, 255, 255], radius: 20 }, ...words(44, 400, 30), ...words(30, 560, 12), ...photo, ...words(30, 1000, 30)]), percent(card)).lines ?? [];
+  const rows = [200, 400, 560];
+  assert.equal(lines.length, rows.length, JSON.stringify(lines));
+  rows.forEach((y, index) => {
+    assert.ok(Math.abs(lines[index]![0] - (y / H) * 100) < 0.3 && Math.abs(lines[index]![1] - ((y + 9) / H) * 100) < 0.3, JSON.stringify(lines));
+  });
+});
+
+test("nothing of the background comes along with a card", () => {
+  for (const x of [23, 24, 25]) {
+    for (const guess of [-0.3, 0, 0.17, 0.4]) {
+      const box = { ...card, x };
+      const snapped = snapRegion(paint(W, H, [20, 20, 20], [{ ...box, color: [255, 255, 255], radius: 20 }, ...words(60, 400, 20)]), { ...percent(box), x: (x / W) * 100 + guess });
+      const [left, right] = [(snapped.x / 100) * W, ((snapped.x + snapped.width) / 100) * W];
+      assert.ok(left >= x && left < x + 2 && right <= x + box.w && right > x + box.w - 2, `${x}: from ${left} to ${right}`);
+    }
+  }
+});
+
+test("the frame of a chart is not taken for the side of its card", () => {
+  const [ink, frame] = [[30, 30, 30], { x: 50, y: 325, w: 382, h: 165 }] as [[number, number, number], typeof card];
+  // Its last label stands under the corner of the frame, and goes on beyond it.
+  const chart = paint(W, H, [231, 228, 251], [
+    { ...card, color: [255, 255, 255], radius: 20 },
+    { ...frame, color: ink },
+    { x: frame.x + 1, y: frame.y + 1, w: frame.w - 2, h: frame.h - 2, color: [255, 255, 255] },
+    ...words(60, 496, 5),
+    ...words(414, 496, 5),
+  ]);
+  for (const [dx, dw] of [[0, 0], [0.8, -1.6], [-0.8, 1.6]]) {
+    const target = percent(card);
+    close(snapRegion(chart, { ...target, x: target.x + dx!, width: target.width + dw! }), target);
+  }
+});
+
 test("a section title above a card is left out", () => {
   const titled = paint(W, H, [242, 242, 247], [...words(24, 270, 8), { ...card, color: [255, 255, 255], radius: 20 }, ...words(44, 330, 14), ...words(44, 470, 24)]);
   const wanted = percent({ x: card.x, y: 262, w: card.w, h: card.y + card.h - 262 });

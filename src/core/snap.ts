@@ -9,9 +9,13 @@ import { clampRegion, type CropRegion } from "./devices.ts";
 export type SnappedRegion = CropRegion & {
   /** Corner radius of the card that was found, in percent of the region's width. */
   radius?: number;
+  /** Where words and icons stand in and around the region, from and to in percent of the picture's height. */
+  lines?: Line[];
   /** True when an edge still runs through something. Do not lift such a region. */
   cuts?: boolean;
 };
+
+export type Line = [from: number, to: number];
 
 export type Pixels = {
   data: Uint8Array | Uint8ClampedArray;
@@ -123,6 +127,12 @@ const findCard = (pixels: Pixels, luma: Uint8Array, region: Edges, settled: Edge
       return changes[1]! > 9 ? changes[Math.floor(changes.length / 2)]! : 0;
     };
 
+    /** The same color on both sides of a change, so it is a line and not the end of a surface. */
+    const goesOn = (from: number, to: number): boolean => {
+      const changes = PROBES.map((along) => difference(sample(along, place(from) - inward), sample(along, place(to) + 4 * inward))).sort((a, b) => a - b);
+      return changes[Math.floor(changes.length / 2)]! <= 6;
+    };
+
     const steps: Step[] = [];
     const last = Math.round(margin + reach);
     for (let step = 0; step < last; step += 1) {
@@ -135,8 +145,9 @@ const findCard = (pixels: Pixels, luma: Uint8Array, region: Edges, settled: Edge
       }
       const before = steps.at(-1);
       const gap = before ? step - before.to : Number.POSITIVE_INFINITY;
-      // A soft shadow is a weaker change right before the edge itself.
-      const shadow = before && (gap <= width * 0.03 ? strength > before.strength * 0.8 : gap <= width * 0.06 && strength > before.strength * 1.6);
+      // A soft shadow is a weaker change right before the edge itself. Where the same surface goes on
+      // behind the stronger one, that is only a line in the card, like the frame of a chart.
+      const shadow = before && !goesOn(step, to) && (gap <= width * 0.03 ? strength > before.strength * 0.8 : gap <= width * 0.06 && strength > before.strength * 1.6);
       if (before && shadow) steps[steps.length - 1] = { from: before.from, near: step, to, strength };
       else steps.push({ from: step, near: step, to, strength });
       step = to + 1;
@@ -204,7 +215,53 @@ const findCard = (pixels: Pixels, luma: Uint8Array, region: Edges, settled: Edge
     return depth;
   };
   const depth = Math.min(inset(1, left), inset(-1, right));
-  return { ...card, radius: depth >= limit ? 0 : depth / 0.293, topIsOpen };
+  // Every edge is a pixel that lies inside the card. Ending in the middle of it leaves no sliver of the background around the card.
+  const middle = (edge: number): number => Math.round(edge) + 0.5;
+  return { left: middle(left), right: middle(right), top: middle(top), bottom: middle(bottom), radius: depth >= limit ? 0 : depth / 0.293, topIsOpen };
+};
+
+const COLUMNS = 16;
+/** Gaps smaller than this, in percent of the height, hold no edge. */
+const NARROW_GAP = 0.5;
+
+/**
+ * The rows with words and icons in and around a region. An enlarged card is
+ * larger than the original, so layout.ts has to know where its edges may lie.
+ * Looks at one narrow column after the other: a line of words is low in every
+ * column it crosses, while a photo, a chart or the side of a card is tall and
+ * may lie half under the card.
+ */
+const findLines = (luma: Uint8Array, width: number, height: number, region: Edges): Line[] => {
+  const near = height * 0.14;
+  const tallest = height * 0.05;
+  const dot = Math.max(2, Math.round(height * 0.003));
+  const end = Math.min(height, Math.round(region.bottom + near));
+  const taken = new Uint8Array(height);
+  for (let column = 0; column < COLUMNS; column += 1) {
+    const left = Math.round((column * width) / COLUMNS);
+    const count = Math.round(((column + 1) * width) / COLUMNS) - left;
+    const hasMarks = (y: number): boolean => busyness(luma, y * width + left, 1, count) > 1;
+    for (let y = Math.max(0, Math.round(region.top - near - tallest)); y < end; y += 1) {
+      if (!hasMarks(y)) continue;
+      let last = y;
+      // The dot of an i belongs to its letter.
+      for (let next = y + 1; next < height && next - last <= dot; next += 1) if (hasMarks(next)) last = next;
+      if (last - y < tallest) taken.fill(1, y, last + 1);
+      y = last;
+    }
+  }
+
+  const lines: Line[] = [];
+  for (let y = 0; y < height; y += 1) {
+    if (!taken[y]) continue;
+    const from = (y / height) * 100;
+    while (y < height && taken[y]) y += 1;
+    const to = (y / height) * 100;
+    const before = lines.at(-1);
+    if (before && from - before[1] < NARROW_GAP) before[1] = to;
+    else lines.push([from, to]);
+  }
+  return lines.map(([from, to]) => [Number(from.toFixed(1)), Number(to.toFixed(1))]);
 };
 
 export const snapRegion = (pixels: Pixels, region: CropRegion): SnappedRegion => {
@@ -274,8 +331,10 @@ export const snapRegion = (pixels: Pixels, region: CropRegion): SnappedRegion =>
   const settled = { left, right, top, bottom };
   const found = findCard(pixels, luma, whole, settled) ?? findCard(pixels, luma, settled, settled);
   const card = found && !found.topIsOpen ? found : (cardBelowHeading() ?? found ?? findCard(pixels, luma, whole, settled, true));
-  if (card) return { ...percent(card), radius: Number(((card.radius / (card.right - card.left)) * 100).toFixed(2)) };
+  const lines = findLines(luma, width, height, card ?? settled);
+  const around = lines.length > 0 ? { lines } : {};
+  if (card) return { ...percent(card), radius: Number(((card.radius / (card.right - card.left)) * 100).toFixed(2)), ...around };
   const crossed =
     [Math.round(top), Math.round(bottom)].some((line) => line > 0 && line < height - 1 && rowCost(line) > 3) || runsThrough(Math.round(left)) || runsThrough(Math.round(right));
-  return { ...percent(settled), ...(crossed ? { cuts: true } : {}) };
+  return { ...percent(settled), ...around, ...(crossed ? { cuts: true } : {}) };
 };

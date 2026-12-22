@@ -1,5 +1,6 @@
 import { frameHeightRatio, screenInset, type CropRegion } from "./devices.ts";
 import { type DeviceType } from "./sizes.ts";
+import { type Line } from "./snap.ts";
 import { breakLines, phraseFits, textWidth, type KeptPhrase, type TypeSpec } from "./type.ts";
 
 /**
@@ -61,7 +62,7 @@ export type LayoutInput = {
   emphasis?: string;
   subheadline: string;
   align: "left" | "center";
-  focus: (CropRegion & { radius?: number }) | null;
+  focus: (CropRegion & { radius?: number; lines?: Line[] }) | null;
 };
 
 export type LayoutContext = {
@@ -82,6 +83,8 @@ export type LayoutContext = {
 const TILT_DEGREES = -8;
 /** Share of a device that has to be out of sight before a cut at its top looks intended. */
 const CLEAR_CUT = 0.1;
+/** How far a lifted card reaches over the edges of the original below it, as a share of the canvas width. */
+const RIM = 0.004;
 
 type TextMetrics = Pick<ScreenLayout, "headlinePx" | "headlineLineHeight" | "emphasisWhole" | "subheadlinePx" | "gapPx"> & { height: number };
 
@@ -136,6 +139,54 @@ const measureAt = (input: LayoutInput, context: LayoutContext, headlinePx: numbe
     gapPx,
     height: Math.ceil(height),
   };
+};
+
+type LiftedCard = {
+  /** The size it should have, and the middle it should have. */
+  width: number;
+  centerY: number;
+  widest: number;
+  /** Height divided by width. */
+  shape: number;
+  /** Where the card may lie, from its highest to its lowest edge. */
+  range: [from: number, to: number];
+  /** The smaller original below it, which has to stay covered. */
+  original: [from: number, to: number];
+  /** Where words and icons stand on the screen below. */
+  lines: Line[];
+  /** Space between an edge and the words that stay in sight. */
+  air: number;
+  /** How far the card may move. */
+  reach: number;
+};
+
+/**
+ * The size and place of the lifted card. It may grow, shrink and move a little,
+ * so that its edges do not run through a line of words or an icon.
+ */
+const settleCard = ({ width: wanted, centerY, widest, shape, range, original, lines, air, reach }: LiftedCard): { width: number; height: number; top: number } => {
+  // Words that stay in sight get some air, above the top edge and below the bottom edge. The others have to vanish whole.
+  const cut = (edge: number, side: "top" | "bottom"): number => {
+    if (lines.some(([from, to]) => edge > from - air * 0.4 && edge < to + air * 0.4)) return 1;
+    return lines.some(([from, to]) => (side === "top" ? edge > from && edge < to + air : edge > from - air && edge < to)) ? 0.6 : 0;
+  };
+  let best = { width: wanted, height: 0, top: 0 };
+  let least = Infinity;
+  for (let change = -10; change <= 10; change += 1) {
+    const width = Math.round(wanted * (1 + change / 100));
+    if (width > widest && change > 0) continue;
+    const height = Math.round(width * shape);
+    const middle = Math.max(range[0], Math.min(range[1] - height, centerY - height / 2));
+    for (let step = -32; step <= 32; step += 1) {
+      const top = Math.round(middle + (step / 32) * reach);
+      if (step !== 0 && (top < range[0] || top + height > range[1])) continue;
+      // Sizes are whole pixels, so the last one is not worth a move.
+      const bare = top > original[0] + 1 || top + height < original[1] - 1 ? 2 : 0;
+      const cost = bare + cut(top, "top") + cut(top + height, "bottom") + Math.abs(change) * 0.03 + (Math.abs(step) / 32) * 0.25;
+      if (cost < least) [best, least] = [{ width, height, top }, cost];
+    }
+  }
+  return best;
 };
 
 const place = (input: LayoutInput, context: LayoutContext, text: TextMetrics): ScreenLayout => {
@@ -199,6 +250,20 @@ const place = (input: LayoutInput, context: LayoutContext, text: TextMetrics): S
     left = Math.round((W - width) / 2);
   }
 
+  const inset = screenInset(device, context.imageAspect);
+  const lifted = layout === "lift" ? input.focus : null;
+  if (lifted) {
+    // The enlarged card lies on top of the original. When that sits low, a smaller device brings all of it into the picture.
+    const available = H - bottomMargin - RIM * W - top;
+    const end = inset.y + ((lifted.y + lifted.height) / 100) * (1 - inset.y * 2);
+    const fitting = Math.floor((available / (ratio * end)) * factor);
+    if (fitting < width) {
+      width = fitting;
+      if ((top + width * ratio - H) / (width * ratio) < 0.07) width = Math.min(width, Math.floor((H - bottomMargin - top) / ratio));
+      left = Math.round((W - width) / 2);
+    }
+  }
+
   // Somebody asked for a smaller device: let the free space sit around it, not on one side.
   if (!noText && factor < 1 && rotate === 0) {
     const [from, to] = layout === "flip" ? [bottomMargin, textTop - gap] : [textTop + text.height + gap, H - bottomMargin];
@@ -208,29 +273,42 @@ const place = (input: LayoutInput, context: LayoutContext, text: TextMetrics): S
   const deviceBox = { left, top, width, height: Math.round(width * ratio), rotate };
 
   let crop: ScreenLayout["crop"] = null;
-  if (layout === "lift" && input.focus) {
-    const inset = screenInset(device, context.imageAspect);
+  if (lifted) {
+    const region = lifted;
     const screenWidth = width * inset.width;
     const screenHeight = deviceBox.height * (1 - inset.y * 2);
-    const region = input.focus;
-    const centerY = top + deviceBox.height * inset.y + ((region.y + region.height / 2) / 100) * screenHeight;
+    const screenTop = top + deviceBox.height * inset.y;
+    const perPercent = screenHeight / 100;
     const natural = (region.width / 100) * screenWidth;
-    const cardWidth = Math.round(Math.min(W * 0.94, Math.max(W * 0.72, natural * 1.24)));
-    const pixelsPerPercent = cardWidth / region.width;
-    const cardHeight = Math.round((region.height * pixelsPerPercent * screenHeight) / screenWidth);
-    const lowest = H - bottomMargin - cardHeight;
-    const highest = top + deviceBox.height * 0.06;
-    crop = {
-      x: region.x,
-      y: region.y,
-      width: region.width,
-      height: region.height,
-      cardWidth,
-      cardHeight,
-      left: Math.round((W - cardWidth) / 2),
-      top: Math.round(Math.max(highest, Math.min(lowest, centerY - cardHeight / 2))),
-      radius: Math.round(cardWidth * (region.radius ? region.radius / 100 : 0.045)),
-    };
+    const shape = (region.height * perPercent) / natural;
+    const range: [number, number] = [top + deviceBox.height * 0.06, H - bottomMargin];
+    // A tall, narrow part is held back by the height of the picture.
+    const widest = Math.min(W * 0.94, (range[1] - range[0]) / shape);
+    const card = settleCard({
+      width: Math.round(Math.min(widest, Math.max(W * 0.72, natural * 1.24))),
+      centerY: screenTop + (region.y + region.height / 2) * perPercent,
+      widest,
+      shape,
+      range,
+      original: [screenTop + region.y * perPercent - RIM * W, screenTop + (region.y + region.height) * perPercent + RIM * W],
+      lines: (region.lines ?? []).map(([from, to]) => [screenTop + from * perPercent, screenTop + to * perPercent]),
+      air: perPercent * 0.5,
+      reach: H * 0.04,
+    });
+    // A part that cannot get larger than it already is stays where it is.
+    if (card.width > natural * 1.04) {
+      crop = {
+        x: region.x,
+        y: region.y,
+        width: region.width,
+        height: region.height,
+        cardWidth: card.width,
+        cardHeight: card.height,
+        left: Math.round((W - card.width) / 2),
+        top: card.top,
+        radius: Math.round(card.width * (region.radius ? region.radius / 100 : 0.045)),
+      };
+    }
   }
 
   return {

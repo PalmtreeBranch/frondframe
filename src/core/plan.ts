@@ -2,7 +2,7 @@ import { contrast, mix, normalizeHex, readableOn } from "./color.ts";
 import { clampRegion, type CropRegion, type FrameTone } from "./devices.ts";
 import { DEFAULT_DISPLAY_FONT, DEFAULT_TEXT_FONT, findFont } from "./fonts.ts";
 import { LAYOUT_IDS, type LayoutId } from "./layout.ts";
-import { snapRegion, type Pixels } from "./snap.ts";
+import { snapRegion, type Line, type Pixels } from "./snap.ts";
 
 /**
  * A set plan is the art direction for a whole set: one visual idea, and a
@@ -24,6 +24,8 @@ export type Focus = CropRegion & {
   label: string;
   /** Corner radius in percent of the region's width, when snap.ts found a card. */
   radius?: number;
+  /** Where words and icons stand in and around the region, measured by snap.ts. */
+  lines?: Line[];
 };
 
 export type ScreenPlan = {
@@ -130,7 +132,11 @@ const normalizeFocus = (value: unknown): Focus | null => {
     height: raw.height * scale,
   });
   const radius = number(value.radius, 0, 40, Number.NaN);
-  return { ...region, label: text(value.label, 60), ...(Number.isFinite(radius) ? { radius } : {}) };
+  const lines = (Array.isArray(value.lines) ? value.lines : []).slice(0, 100).flatMap((entry: unknown): Line[] => {
+    const [from, to] = Array.isArray(entry) ? entry.map((edge) => number(edge, 0, 100, Number.NaN)) : [];
+    return from !== undefined && to !== undefined && from < to ? [[from, to]] : [];
+  });
+  return { ...region, label: text(value.label, 60), ...(Number.isFinite(radius) ? { radius } : {}), ...(lines.length > 0 ? { lines } : {}) };
 };
 
 const normalizeScreen = (value: unknown): ScreenPlan => {

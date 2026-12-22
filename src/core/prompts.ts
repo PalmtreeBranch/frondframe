@@ -173,7 +173,7 @@ export const revisePrompt = ({ request, plan, brief = "", options = {}, device, 
       .replace("{fonts}", FONT_LIBRARY.map((font) => font.family).join(", ")),
     user: [
       ...(brief.trim() ? [`The app, in its maker's own words:\n<brief>\n${brief.trim().slice(0, 1500)}\n</brief>`] : []),
-      `The plan of the set, with ${plan.screens.length} ${plan.screens.length === 1 ? "picture" : "pictures"}:\n${JSON.stringify(plan)}`,
+      `The plan of the set, with ${plan.screens.length} ${plan.screens.length === 1 ? "picture" : "pictures"}:\n${JSON.stringify(plan, (key, value: unknown) => (key === "lines" ? undefined : value))}`,
       ...(rules.length > 0 ? [`Choices the maker made before. They still hold, unless the request says otherwise:\n${list(rules)}`] : []),
       `The request:\n<request>\n${request.trim()}\n</request>`,
     ].join("\n\n"),
@@ -196,6 +196,10 @@ export const readRevision = (value: unknown, screenCount: number): Revision | nu
   const changes = isRecord(value.changes)
     ? Object.fromEntries(Object.entries(value.changes).filter(([, entry]) => (Array.isArray(entry) ? true : isRecord(entry) ? Object.keys(entry).length > 0 : entry !== null && entry !== "")))
     : {};
+  // It never saw the screenshots, so it may take an enlarged part away, but not point at another one.
+  if (Array.isArray(changes.screens)) {
+    changes.screens = changes.screens.map((entry: unknown) => (isRecord(entry) && entry.focus ? Object.fromEntries(Object.entries(entry).filter(([key]) => key !== "focus")) : entry));
+  }
   if (Array.isArray(changes.screens) && changes.screens.length === 0) delete changes.screens;
   const edits = (Array.isArray(value.edits) ? value.edits : []).flatMap((entry: unknown) => {
     const index = isRecord(entry) ? Number(entry.screen) - 1 : -1;

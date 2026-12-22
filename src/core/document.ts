@@ -35,7 +35,10 @@ body{font-family:'Inter',ui-sans-serif,system-ui,sans-serif;-webkit-font-smoothi
 h1,h2,h3,h4,h5,h6{margin:0;font-size:inherit;font-weight:inherit}
 p,ul,ol,figure{margin:0;padding:0}
 img,svg{display:block}
-.ff-measuring [data-ff-textbox] *{translate:none!important;rotate:none!important;scale:none!important}`;
+.ff-measuring [data-ff-textbox] *{translate:none!important;rotate:none!important;scale:none!important}
+[data-ff-hold]{white-space:nowrap}
+[data-ff-hold] *{white-space:normal}
+[data-ff-even]:not([contenteditable]){text-wrap:wrap!important;padding-left:var(--ff-left)!important;padding-right:var(--ff-right)!important}`;
 
 /**
  * Runs inside the page. Waits for styles, fonts and pictures, adapts the text
@@ -72,6 +75,15 @@ function adaptScript(){
     if(cfg.locale.complex){el.style.letterSpacing='0';if(css.fontStyle==='italic')el.style.fontStyle='normal'}
     if(cfg.locale.breaks)el.style.wordBreak=cfg.locale.breaks;
     if(cfg.locale.rtl){el.dir='rtl';if(css.textAlign==='left')el.style.textAlign='right'}
+  });
+}
+
+// Some fonts have letters of another shape for large text. Not every browser picks them by itself.
+function shapeLetters(){
+  var stage=canvas();
+  if(!stage)return;
+  textElements(stage).filter(function(el){return getComputedStyle(el).fontVariationSettings==='normal'}).forEach(function(el){
+    el.style.fontVariationSettings='"opsz" '+Math.round(parseFloat(getComputedStyle(el).fontSize));
   });
 }
 
@@ -116,6 +128,47 @@ function shrinkable(box){
   });
 }
 
+// A line can end right after words that are kept together. What touches them, like a comma, stays with them.
+function hold(words){
+  var line=words.parentElement,before=words.previousSibling,after=words.nextSibling;
+  var head=before&&before.nodeType===3?/\\S*$/.exec(before.nodeValue)[0].length:0;
+  var tail=after&&after.nodeType===3?/^\\S*/.exec(after.nodeValue)[0].length:0;
+  if(line.hasAttribute('data-ff-hold')||!head&&!tail)return;
+  if(tail)after.splitText(tail);
+  if(head)before=before.splitText(before.nodeValue.length-head);
+  var holder=document.createElement('span');
+  holder.setAttribute('data-ff-hold','');
+  line.insertBefore(holder,words);
+  if(head)holder.appendChild(before);
+  holder.appendChild(words);
+  if(tail)holder.appendChild(after);
+}
+
+// Browsers disagree on even lines when some words are highlighted: Safari may not even them out at all,
+// Firefox can break in the wrong place. So such a text gets the narrowest room here that takes no further line.
+function even(line){
+  var css=getComputedStyle(line),wrap=css.textWrapStyle||css.textWrap||line.getAttribute('style')||'';
+  if(css.display!=='block'||wrap.indexOf('balance')===-1)return;
+  var left=parseFloat(css.paddingLeft),right=parseFloat(css.paddingRight),full=line.clientWidth-left-right;
+  var align=css.textAlign==='start'?(css.direction==='rtl'?'right':'left'):css.textAlign;
+  var before=align==='center'?0.5:align==='right'?1:0;
+  var set=function(room){
+    line.style.setProperty('--ff-left',left+(full-room)*before+'px');
+    line.style.setProperty('--ff-right',right+(full-room)*(1-before)+'px');
+  };
+  set(full);
+  line.setAttribute('data-ff-even','');
+  var height=line.offsetHeight,zoom=line.getBoundingClientRect().width/line.offsetWidth||1,all=document.createRange();
+  all.selectNodeContents(line);
+  var least=0,most=full;
+  while(most-least>0.5){
+    var room=(least+most)/2;
+    set(room);
+    if(line.offsetHeight<=height&&all.getBoundingClientRect().width/zoom<=room+0.5)most=room;else least=room;
+  }
+  set(most);
+}
+
 function fit(){
   var stage=canvas();
   if(!stage)return 1;
@@ -128,6 +181,7 @@ function fit(){
       return {el:el,size:size};
     });
     if(!parts.length)return;
+    Array.prototype.forEach.call(box.querySelectorAll('[data-ff-even]'),function(el){el.removeAttribute('data-ff-even')});
     var apply=function(scale){parts.forEach(function(part){
       if(scale===1&&!part.el.hasAttribute('data-ff-size'))return;
       part.el.setAttribute('data-ff-size',String(part.size));
@@ -139,6 +193,7 @@ function fit(){
     var fits=function(){return box.scrollHeight<=limitH&&box.scrollWidth<=limitW};
     // Highlighted words stay on one line, unless a translation makes them too long for it.
     var kept=Array.prototype.slice.call(box.querySelectorAll('[data-ff-keep]'));
+    kept.forEach(hold);
     var broken=function(el){
       var look=getComputedStyle(el);
       return el.offsetHeight>1.7*(parseFloat(look.lineHeight)||1.2*parseFloat(look.fontSize));
@@ -148,6 +203,7 @@ function fit(){
     var scale=1;
     while(!fits()&&scale>0.4){scale=Math.round((scale-0.025)*1000)/1000;apply(scale)}
     smallest=Math.min(smallest,scale);
+    Array.prototype.forEach.call(box.querySelectorAll('h1,h2,h3,p'),function(el){if(el.firstElementChild)even(el)});
   });
   document.documentElement.classList.remove('ff-measuring');
   return smallest;
@@ -156,6 +212,7 @@ function fit(){
 async function settle(){
   var report={type:'FF_READY',frameId:cfg.frameId,styled:await styled()};
   adaptScript();
+  shapeLetters();
   var results=await Promise.all([fonts(),pictures()]);
   report.missingFonts=results[0];report.brokenImages=results[1];
   report.textScale=fit();
