@@ -1,0 +1,59 @@
+{
+  "name": "frondframe",
+  "version": "0.1.0",
+  "description": "App Store and Google Play screenshots from your real app screens. An MCP server and command line tool that run on your own computer.",
+  "license": "MIT",
+  "author": "FrondFrame contributors",
+  "homepage": "https://github.com/PalmtreeBranch/frondframe#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/PalmtreeBranch/frondframe.git"
+  },
+  "bugs": "https://github.com/PalmtreeBranch/frondframe/issues",
+  "keywords": [
+    "mcp",
+    "mcp-server",
+    "app-store",
+    "google-play",
+    "screenshots",
+    "app-store-screenshots",
+    "aso",
+    "fastlane"
+  ],
+  "type": "module",
+  "engines": {
+    "node": "^20.19.0 || >=22.0.0"
+  },
+  "bin": {
+    "frondframe": "dist/cli.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist",
+    "LICENSE",
+    "README.md"
+  ],
+  "scripts": {
+    "clean": "node -e \"for (const folder of ['dist', '.build']) require('node:fs').rmSync(folder, { recursive: true, force: true })\"",
+    "build": "npm run clean && tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "test": "tsc && node --test .build/test/*.test.js",
+    "prepare": "npm run build"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "playwright-core": "^1.66.1",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^20.19.0",
+    "typescript": "^7.1.2"
+  }
+}

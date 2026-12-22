@@ -1,0 +1,125 @@
+import { readdir } from "node:fs/promises";
+import path from "node:path";
+import { findLocale } from "./core/locales.ts";
+import { findStoreSize, sizesForDevice, STORE_LIMITS, STORE_SIZES, type Store, type StoreSize } from "./core/sizes.ts";
+import { FrondFrameError } from "./errors.ts";
+import { removeInside, toAbsolute, writeInside } from "./files.ts";
+import { DEFAULT_LANGUAGE, EXPORT_FOLDER, languageName, readLanguage, readSize, type Project, type ProjectData } from "./project.ts";
+import type { Studio } from "./studio.ts";
+
+/**
+ * Store-ready files in the folders that fastlane reads:
+ *
+ *   screenshots/<locale>/                                   deliver, App Store
+ *   metadata/android/<locale>/images/phoneScreenshots/      supply, Google Play
+ */
+
+export type ExportInput = { sizes?: string[]; languages?: string[]; out?: string; base?: string; onStep?: (message: string, done: number, total: number) => void };
+export type ExportedGroup = { store: Store; language: string; size: StoreSize; folder: string; files: string[] };
+export type ExportResult = { folder: string; groups: ExportedGroup[]; warnings: string[] };
+
+const storeName: Record<Store, string> = { "app-store": "The App Store", "google-play": "Google Play" };
+const GOOGLE_PLAY_BYTES = 8 * 1024 * 1024;
+
+/** The size of the design, and for iPhone also the display size that Apple insists on. */
+export const defaultSizes = (data: Pick<ProjectData, "device" | "dimensions">): StoreSize[] => {
+  const design = findStoreSize(data.dimensions)!;
+  const required = data.device === "iphone" ? findStoreSize("1206x2622")! : design;
+  return design.label === required.label ? [design] : [design, required];
+};
+
+const code = (language: string, store: Store): string | null => {
+  if (language === DEFAULT_LANGUAGE) return "en-US";
+  const locale = findLocale(language);
+  return (store === "app-store" ? locale?.appStore : locale?.googlePlay) ?? null;
+};
+
+/** Google Play has a list per kind of screen; a tablet picture belongs in both tablet lists. */
+const foldersFor = (size: StoreSize, locale: string): string[] => {
+  if (size.store === "app-store") return [`screenshots/${locale}`];
+  const images = `metadata/android/${locale}/images`;
+  return size.device === "android" ? [`${images}/phoneScreenshots`] : [`${images}/sevenInchScreenshots`, `${images}/tenInchScreenshots`];
+};
+
+/** Which lists of a store a size is for. Two sizes with the same answer would be uploaded into the same list. */
+const listOf = (size: StoreSize): string => (size.store === "app-store" ? size.label : size.device);
+
+const fileName = (size: StoreSize, screen: number): string => `${size.id}_${String(screen).padStart(2, "0")}.png`;
+
+/** Files of ours for the same list. Whatever else is in the folder is left alone. */
+const isOwnFile = (name: string, size: StoreSize): boolean => {
+  const id = /^(.+)_\d{2}\.png$/.exec(name)?.[1];
+  const other = id ? STORE_SIZES.find((entry) => entry.id === id) : undefined;
+  return other !== undefined && listOf(other) === listOf(size);
+};
+
+export const exportSet = async (studio: Studio, project: Project, input: ExportInput = {}): Promise<ExportResult> => {
+  const { data } = project;
+  const sizes = input.sizes?.length ? [...new Map(input.sizes.map((size) => [readSize(size).id, readSize(size)])).values()] : defaultSizes(data);
+  const foreign = sizes.find((size) => size.device !== data.device);
+  if (foreign) {
+    throw new FrondFrameError(
+      "wrong_device",
+      `${foreign.dimensions} is a size for ${foreign.label}, and this set is made from screenshots of another device.`,
+      `Sizes for this set: ${sizesForDevice(data.device).map((size) => size.dimensions).join(", ")}. For another device, start a set with screenshots from it.`
+    );
+  }
+  sizes.forEach((size, index) => {
+    const twin = sizes.slice(0, index).find((other) => listOf(other) === listOf(size));
+    if (twin) {
+      throw new FrondFrameError(
+        "same_display",
+        `${twin.dimensions} and ${size.dimensions} go into the same list in the store, so both sets would be shown one after the other.`,
+        "Choose one of them, or export twice into different folders."
+      );
+    }
+  });
+
+  const languages = input.languages?.length ? [...new Set(input.languages.map(readLanguage))] : [data.language, ...Object.keys(data.translations)];
+  const untranslated = languages.filter((language) => language !== data.language && !data.translations[language]);
+  const root = input.out ? toAbsolute(input.out, input.base) : path.join(project.folder, EXPORT_FOLDER);
+  const groups: ExportedGroup[] = [];
+  const warnings = new Set<string>();
+  if (untranslated.length > 0) {
+    throw new FrondFrameError("not_translated", `The set is not translated into ${untranslated.map(languageName).join(", ")} yet.`, "Translate it first, or export only the languages it has.");
+  }
+
+  const jobs = languages.flatMap((language) => sizes.map((size) => ({ language, size })));
+  let done = 0;
+  for (const { language, size } of jobs) {
+    input.onStep?.(`${size.label}, ${languageName(language)}`, done++, jobs.length);
+    const locale = code(language, size.store);
+    if (!locale) {
+      warnings.add(`${storeName[size.store]} has no listing in ${languageName(language)}, so nothing was exported for it.`);
+      continue;
+    }
+    const { min, max } = STORE_LIMITS[size.store];
+    const count = data.screenshots.length;
+    if (count > max) warnings.add(`${storeName[size.store]} takes ${max} pictures per list, so screens ${max + 1} to ${count} were left out.`);
+    if (count < min) warnings.add(`${storeName[size.store]} asks for at least ${min} pictures, this set has ${count}.`);
+
+    const only = Array.from({ length: Math.min(count, max) }, (_, index) => index + 1);
+    const drawn = await studio.render(project, { size, language, only });
+    drawn.warnings.forEach((warning) => warnings.add(languages.length > 1 && language !== data.language ? `${language}: ${warning}` : warning));
+    for (const { screen, png } of drawn.screens) {
+      if (size.store === "google-play" && png.length > GOOGLE_PLAY_BYTES) warnings.add(`Screen ${screen} at ${size.dimensions} is larger than the 8 MB that Google Play allows. Use a plainer screenshot.`);
+    }
+    for (const folder of foldersFor(size, locale)) {
+      const names = drawn.screens.map(({ screen }) => fileName(size, screen));
+      await removeInside(root, folder, (name) => isOwnFile(name, size) && !names.includes(name));
+      const files = await Promise.all(drawn.screens.map(({ png }, index) => writeInside(root, `${folder}/${names[index]}`, png)));
+      groups.push({ store: size.store, language, size, folder: path.join(root, folder), files });
+    }
+  }
+
+  for (const folder of new Set(groups.map((group) => group.folder))) {
+    const written = new Set(groups.flatMap((group) => group.files));
+    const others = (await readdir(folder)).filter((name) => /\.(png|jpe?g)$/i.test(name) && !written.has(path.join(folder, name)));
+    const foreignFiles = others.filter((name) => !STORE_SIZES.some((size) => isOwnFile(name, size)));
+    if (foreignFiles.length > 0) {
+      const names = foreignFiles.slice(0, 4).join(", ");
+      warnings.add(`${folder} also holds pictures that are not from FrondFrame (${names}${foreignFiles.length > 4 ? ", …" : ""}). fastlane uploads everything in that folder.`);
+    }
+  }
+  return { folder: root, groups, warnings: [...warnings] };
+};

@@ -1,0 +1,62 @@
+{
+  "version": 1,
+  "brief": "An app for people who keep forgetting their house plants. It says which plants need water today and how much, shows how the soil dries out from week to week, and measures the light in a room to find plants that like it there. Calm and friendly, for beginners.",
+  "language": "en-US",
+  "device": "iphone",
+  "dimensions": "1320x2868",
+  "options": {},
+  "screenshots": ["screenshots/01-today.png", "screenshots/02-plant.png", "screenshots/03-light.png"],
+  "plan": {
+    "concept": "Sunlight travels along a windowsill, from one picture to the next.",
+    "fonts": { "display": "Bricolage Grotesque", "text": "Inter" },
+    "type": { "weight": 700, "case": "sentence", "align": "left", "emphasis": "marker" },
+    "size": { "headline": 1, "device": 1 },
+    "palette": { "paper": "#f4ead1", "ink": "#17301f", "deep": "#1c4a30", "onDeep": "#f6f1df", "accent": "#eba93b" },
+    "finish": "flat",
+    "backdrop": [
+      { "kind": "circle", "x": 100, "y": 118, "r": 64, "color": "accent", "opacity": 0.9 },
+      { "kind": "path", "d": "M0 172 L300 134 L300 218 L0 218 Z", "fill": true, "width": 8, "color": "deep", "opacity": 1 }
+    ],
+    "screens": [
+      {
+        "headline": "Water at the right moment",
+        "emphasis": "right moment",
+        "subheadline": "Three plants are thirsty today",
+        "layout": "lift",
+        "tone": "paper",
+        "frame": "black",
+        "focus": { "width": 90, "height": 34, "x": 5, "y": 21, "label": "Water today" }
+      },
+      {
+        "headline": "Know every plant by heart",
+        "emphasis": "every plant",
+        "subheadline": "How the soil dries out, week after week",
+        "layout": "flip",
+        "tone": "deep",
+        "frame": "silver",
+        "focus": null
+      },
+      {
+        "headline": "Find light for each corner",
+        "emphasis": "each corner",
+        "subheadline": "Measure first, then choose the plant",
+        "layout": "tilt",
+        "tone": "paper",
+        "frame": "black",
+        "focus": null
+      }
+    ]
+  },
+  "edits": [],
+  "translations": {
+    "German": {
+      "Water at the <1>right moment</1>": "Gießen im <1>richtigen Moment</1>",
+      "Three plants are thirsty today": "Drei Pflanzen haben heute Durst",
+      "Know <1>every plant</1> by heart": "Kenne <1>jede Pflanze</1> ganz genau",
+      "How the soil dries out, week after week": "Wie die Erde trocknet, Woche für Woche",
+      "Find light for <1>each corner</1>": "Licht für <1>jede Ecke</1> finden",
+      "Measure first, then choose the plant": "Erst messen, dann die Pflanze wählen"
+    }
+  },
+  "localizedScreenshots": {}
+}
