@@ -143,7 +143,7 @@ test("words in another language are filed under that language", async (t) => {
   const project = projectIn(brief.text);
   assert.equal((await problem("create_set", { project, plan: EXAMPLE_PLAN, language: "Klingon" })).error, "unknown_language");
   assert.match((await call("create_set", { project, plan: EXAMPLE_PLAN, language: "de" })).text, /words in German/);
-  assert.match((await call("export_set", { project, sizes: ["1206x2622"] })).text, /3 files in screenshots\/de-DE/);
+  assert.match((await call("export_set", { project, sizes: ["1206x2622"] })).text, /3 files in screenshots[\\/]de-DE/);
   const told = await call("design_brief", { screenshots: [SHOTS], brief: "x", folder: "told", language: "sv" });
   assert.match(told.text, /Write every headline and second line in Swedish/);
   assert.doesNotMatch(told.text, /name it as "language"/);
