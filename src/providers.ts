@@ -158,7 +158,38 @@ export type AiOptions = {
 };
 
 const MAX_ATTEMPTS = 3;
+const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
 const LIMITS: Record<Task, number> = { plan: 16_000, edit: 16_000, translate: 8_000 };
+
+const readCustomMaxTokens = (env: NodeJS.ProcessEnv): number => {
+  const raw = env.FRONDFRAME_MAX_TOKENS?.trim();
+  if (!raw) return 6_000;
+  const value = Number(raw);
+  return Number.isInteger(value) && value >= 256 && value <= 128_000 ? value : 6_000;
+};
+
+const readBodyLimited = async (response: Response, providerName: string): Promise<string> => {
+  const length = Number(response.headers.get("content-length"));
+  if (Number.isFinite(length) && length > MAX_RESPONSE_BYTES) {
+    throw new FrondFrameError("bad_answer", `${providerName} sent a response larger than ${MAX_RESPONSE_BYTES / (1024 * 1024)} MB.`, "Check FRONDFRAME_BASE_URL or try another model.");
+  }
+  const body = response.body;
+  if (!body) return response.text();
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > MAX_RESPONSE_BYTES) {
+      await reader.cancel().catch(() => {});
+      throw new FrondFrameError("bad_answer", `${providerName} sent a response larger than ${MAX_RESPONSE_BYTES / (1024 * 1024)} MB.`, "Check FRONDFRAME_BASE_URL or try another model.");
+    }
+    chunks.push(value);
+  }
+  return Buffer.concat(chunks, total).toString("utf8");
+};
 
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 const count = (value: unknown): number => (typeof value === "number" && Number.isFinite(value) ? value : 0);
@@ -196,10 +227,12 @@ export class Ai {
   readonly #log: (message: string) => void;
   readonly #wait: (milliseconds: number) => Promise<void>;
   readonly #proxied: boolean;
+  readonly #customMaxTokens: number;
 
   constructor({ env = process.env, provider, model, fetch: ownFetch, log = () => {}, wait }: AiOptions = {}) {
     const found = pick(env, provider);
-    const chosen = model?.trim() || env.FRONDFRAME_MODEL?.trim();
+    const envModel = found.id === "custom" || !provider ? env.FRONDFRAME_MODEL?.trim() : undefined;
+    const chosen = model?.trim() || envModel;
     this.#provider = chosen ? { ...found, models: { plan: chosen, edit: chosen, translate: chosen } } : found;
     if (!this.#provider.models.plan) {
       throw new FrondFrameError("no_model", "FRONDFRAME_BASE_URL is set, but not which model to use.", "Set FRONDFRAME_MODEL to the name of a model that can see pictures, or pass --model.");
@@ -209,6 +242,7 @@ export class Ai {
     this.#log = log;
     this.#wait = wait ?? ((milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)));
     this.#proxied = Boolean(env.HTTPS_PROXY || env.https_proxy) && env.NODE_USE_ENV_PROXY !== "1";
+    this.#customMaxTokens = readCustomMaxTokens(env);
   }
 
   get providerName(): string {
@@ -244,8 +278,9 @@ export class Ai {
           body,
           signal: question.signal ? AbortSignal.any([timer, question.signal]) : timer,
         });
-        text = await response.text();
+        text = await readBodyLimited(response, name);
       } catch (error) {
+        if (error instanceof FrondFrameError) throw error;
         if (question.signal?.aborted) throw new FrondFrameError("stopped", "Stopped.");
         if (timer.aborted) {
           throw new FrondFrameError("model_timeout", `${name} did not answer within ${timeout / 60_000} minutes.`, "Try again, or choose a faster model with --model or FRONDFRAME_MODEL.");
@@ -283,7 +318,7 @@ export class Ai {
     return {
       model,
       // A small server counts the limit against the room for the whole conversation.
-      [limitName]: id === "custom" ? 6_000 : LIMITS[task],
+      [limitName]: id === "custom" ? this.#customMaxTokens : LIMITS[task],
       ...effort,
       messages: [
         { role: "system", content: system },

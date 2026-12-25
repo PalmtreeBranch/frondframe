@@ -144,6 +144,7 @@ export const readImageInfo = (bytes: Uint8Array): ImageInfo | null => {
   }
   if (bytes.length > 4 && bytes[0] === 0xff && bytes[1] === 0xd8) {
     let at = 2;
+    let orientation = 1;
     while (at + 9 < bytes.length) {
       if (bytes[at] !== 0xff) {
         at += 1;
@@ -154,8 +155,37 @@ export const readImageInfo = (bytes: Uint8Array): ImageInfo | null => {
         at += 1;
         continue;
       }
+      if (marker === 0xe1 && at + 16 < bytes.length) {
+        const segmentLength = view.getUint16(at + 2);
+        const end = Math.min(bytes.length, at + 2 + segmentLength);
+        if (ascii(at + 4, 6) === "Exif\0\0" && at + 18 <= end) {
+          const tiff = at + 10;
+          const little = ascii(tiff, 2) === "II";
+          if (little || ascii(tiff, 2) === "MM") {
+            const firstIfd = view.getUint32(tiff + 4, little);
+            const ifd = tiff + firstIfd;
+            if (ifd + 2 <= end) {
+              const entries = view.getUint16(ifd, little);
+              for (let i = 0; i < entries; i += 1) {
+                const entry = ifd + 2 + i * 12;
+                if (entry + 12 > end) break;
+                if (view.getUint16(entry, little) === 0x0112) {
+                  orientation = view.getUint16(entry + 8, little);
+                  break;
+                }
+              }
+            }
+          }
+        }
+        at += 2 + segmentLength;
+        continue;
+      }
       const isFrame = marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc;
-      if (isFrame) return { type: "jpeg", width: view.getUint16(at + 7), height: view.getUint16(at + 5), alpha: false };
+      if (isFrame) {
+        const width = view.getUint16(at + 7);
+        const height = view.getUint16(at + 5);
+        return orientation >= 5 && orientation <= 8 ? { type: "jpeg", width: height, height: width, alpha: false } : { type: "jpeg", width, height, alpha: false };
+      }
       if (marker === 0xd8 || (marker >= 0xd0 && marker <= 0xd9)) {
         at += 2;
         continue;

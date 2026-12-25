@@ -63,3 +63,11 @@ test("claims that stores reject are pointed out, unless the person wrote them", 
   assert.deepEqual(findRiskyClaims("Free forever", "a free timer"), []);
   assert.deepEqual(findRiskyClaims("Water at the right moment"), []);
 });
+
+test("findEmphasisRange handles Unicode case-folding length changes", async () => {
+  const { findEmphasisRange } = await import("../src/core/plan.ts");
+  const headline = "İstanbul şimdi hazır";
+  const range = findEmphasisRange(headline, "hazır");
+  assert.ok(range);
+  assert.equal(headline.slice(range[0], range[1]), "hazır");
+});

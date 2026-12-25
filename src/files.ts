@@ -20,7 +20,13 @@ const isMissing = (error: unknown): boolean => {
 /** Accepts what people paste: quotes, ~ and file:// addresses. */
 export const toAbsolute = (input: string, base = process.cwd()): string => {
   let value = input.trim().replace(/^(['"])(.*)\1$/, "$2");
-  if (/^file:\/\//i.test(value)) value = fileURLToPath(value);
+  if (/^file:\/\//i.test(value)) {
+    try {
+      value = fileURLToPath(value);
+    } catch {
+      throw new FrondFrameError("bad_path", `"${input}" is not a valid file:// path.`, "Pass a normal file or folder path instead.");
+    }
+  }
   if (value === "~" || /^~[\\/]/.test(value)) value = path.join(homedir(), value.slice(1));
   return path.resolve(base, value);
 };

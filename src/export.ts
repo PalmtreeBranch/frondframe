@@ -14,7 +14,15 @@ import type { Studio } from "./studio.ts";
  *   metadata/android/<locale>/images/phoneScreenshots/      supply, Google Play
  */
 
-export type ExportInput = { sizes?: string[]; languages?: string[]; out?: string; base?: string; onStep?: (message: string, done: number, total: number) => void };
+export type RenderedGroup = { store: Store; language: string; size: StoreSize; screens: Array<{ screen: number; png: Uint8Array }>; warnings: string[] };
+export type ExportInput = {
+  sizes?: string[];
+  languages?: string[];
+  out?: string;
+  base?: string;
+  onStep?: (message: string, done: number, total: number) => void;
+  onRendered?: (group: RenderedGroup) => Promise<void> | void;
+};
 export type ExportedGroup = { store: Store; language: string; size: StoreSize; folder: string; files: string[] };
 export type ExportResult = { folder: string; groups: ExportedGroup[]; warnings: string[] };
 
@@ -100,6 +108,7 @@ export const exportSet = async (studio: Studio, project: Project, input: ExportI
 
     const only = Array.from({ length: Math.min(count, max) }, (_, index) => index + 1);
     const drawn = await studio.render(project, { size, language, only });
+    await input.onRendered?.({ store: size.store, language, size, screens: drawn.screens, warnings: drawn.warnings });
     drawn.warnings.forEach((warning) => warnings.add(languages.length > 1 && language !== data.language ? `${language}: ${warning}` : warning));
     for (const { screen, png } of drawn.screens) {
       if (size.store === "google-play" && png.length > GOOGLE_PLAY_BYTES) warnings.add(`Screen ${screen} at ${size.dimensions} is larger than the 8 MB that Google Play allows. Use a plainer screenshot.`);

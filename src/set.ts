@@ -115,6 +115,15 @@ export const textsOf = (screens: BuiltScreen[]): SetText[] => {
   return [...found.values()].map((entry, index) => ({ id: textId(entry.text, index + 1), ...entry }));
 };
 
+export const plainText = (value: string): string => plain(value);
+
+/** Checks whether a source text has a translation stored by exact key or tag-stripped plain text. */
+export const hasTranslation = (translations: Record<string, string>, source: string): boolean => {
+  if (translations[source]?.trim()) return true;
+  const target = plain(source);
+  return Object.entries(translations).some(([key, value]) => Boolean(value.trim()) && plain(key) === target);
+};
+
 /** Puts a translation in. What has no translation yet stays in the original language and is reported. */
 export const translateSet = (screens: BuiltScreen[], language: string, translations: Record<string, string>): BuiltSet => {
   const loose = new Map(Object.entries(translations).map(([source, target]) => [plain(source), target]));

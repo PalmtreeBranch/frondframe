@@ -178,3 +178,11 @@ test("what a plan loses on the way in is said", () => {
   for (const words of [/4 screens, the set has 3/, /Papyrus is not in the font library/, /accent is "tomato"/, /"somewhere else" does not stand/, /"zigzag"/, /was cut to/, /no usable "focus"/]) assert.match(notes, words);
   assert.deepEqual(planNotes(PLAN, normalizePlan(PLAN, 3)), []);
 });
+
+test("malformed file:// URIs fail with FrondFrameError and translation checks ignore tags", async () => {
+  const { toAbsolute } = await import("../src/files.ts");
+  const { hasTranslation } = await import("../src/set.ts");
+  assert.throws(() => toAbsolute("file://not a host/path"), failsWith("bad_path"));
+  assert.equal(hasTranslation({ "Water at the right moment": "Gießen im richtigen Moment" }, "Water at the <1>right moment</1>"), true);
+  assert.equal(hasTranslation({ "Water at the right moment": "  " }, "Water at the <1>right moment</1>"), false);
+});

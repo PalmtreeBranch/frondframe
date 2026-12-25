@@ -106,10 +106,21 @@ test("which service is used can be read and forced", () => {
   assert.equal(new Ai({ env, provider: "openai" }).providerName, "OpenAI");
   assert.equal(new Ai({ env: { ...env, FRONDFRAME_PROVIDER: "openai" } }).providerName, "OpenAI");
   assert.equal(new Ai({ env, model: "meta/muse-ember-1.1" }).modelFor("translate"), "meta/muse-ember-1.1");
+  // Explicit --provider should use that provider's default model rather than a leftover FRONDFRAME_MODEL.
+  assert.equal(new Ai({ env: { ...env, FRONDFRAME_MODEL: "gemma" }, provider: "openai" }).modelFor("plan"), "gpt-6.2-sol");
   assert.deepEqual(configuredProviders(env).map(({ keyName }) => keyName), ["OPENROUTER_API_KEY", "OPENAI_API_KEY"]);
   assert.throws(() => new Ai({ env, provider: "gemini" }), failsWith("no_key", /GEMINI_API_KEY/));
   assert.throws(() => new Ai({ env, provider: "nope" }), failsWith("unknown_provider", /gateway/));
   assert.throws(() => new Ai({ env: {} }), failsWith("no_key", /ANTHROPIC_API_KEY.*MCP server/));
+});
+
+test("custom server supports configurable max tokens and rejects oversized responses", async () => {
+  const custom = setup({ FRONDFRAME_BASE_URL: "http://localhost:11434/v1", FRONDFRAME_MODEL: "gemma", FRONDFRAME_MAX_TOKENS: "12000" }, [chat("ok")]);
+  await custom.ai.ask(question);
+  assert.equal(custom.calls[0]!.body.max_tokens, 12_000);
+
+  const huge = setup({ OPENAI_API_KEY: "x" }, [{ status: 200, body: "x", headers: { "content-length": String(9 * 1024 * 1024) } }]);
+  await assert.rejects(huge.ai.ask(question), failsWith("bad_answer", /larger than 8 MB/));
 });
 
 test("a busy service is asked again, a wrong key is not", async () => {

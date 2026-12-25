@@ -32,7 +32,7 @@ test("help and version", async () => {
   const help = await call([]);
   assert.equal(help.code, 0);
   const names = [...help.out.matchAll(/^ {2}([a-z-]+) {2,}\S/gm)].map((match) => match[1]!);
-  assert.deepEqual(names, ["mcp", "generate", "edit", "translate", "render", "sizes", "styles", "layouts", "fonts", "languages", "doctor", "install-browser"]);
+  assert.deepEqual(names, ["mcp", "generate", "edit", "translate", "render", "validate", "sizes", "styles", "layouts", "fonts", "languages", "doctor", "install-browser"]);
   for (const name of names) {
     const about = await call([name, "--help"]);
     assert.equal(about.code, 0);
@@ -246,4 +246,27 @@ test("translate takes screenshots of the app in that language, checked before an
   const { localizedScreenshots } = JSON.parse(await readFile(path.join(cwd, "set/frondframe.json"), "utf8"));
   assert.equal(localizedScreenshots.Swedish.length, 3);
   assert.deepEqual(await readFile(path.join(cwd, "set", localizedScreenshots.Swedish[0])), await readFile(third!));
+});
+
+test("validate checks a project without a browser", async (t) => {
+  const cwd = await exampleIn(t);
+  const ok = await call(["validate", "set", "--strict"], { cwd });
+  assert.equal(ok.code, 0, ok.notes);
+  assert.match(ok.out, /Valid: 3 screens, 1320x2868, 2 languages, 0 warnings\./);
+
+  const file = path.join(cwd, "set/frondframe.json");
+  const data = JSON.parse(await readFile(file, "utf8"));
+  delete data.translations.German["Three plants are thirsty today"];
+  await writeFile(file, JSON.stringify(data));
+  const warn = await call(["validate", "set"], { cwd });
+  assert.equal(warn.code, 0);
+  assert.match(warn.notes, /Missing German translation/);
+  const strict = await call(["validate", "set", "--strict"], { cwd });
+  assert.equal(strict.code, 1);
+
+  data.plan = null;
+  await writeFile(file, JSON.stringify(data));
+  const noPlan = await call(["check", "set"], { cwd });
+  assert.equal(noPlan.code, 1);
+  assert.match(noPlan.notes, /no plan yet/);
 });

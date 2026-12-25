@@ -5,13 +5,15 @@ import { parseArgs, type ParseArgsConfig } from "node:util";
 import { editWithModel, planWithModel, translateWithModel, variationNames } from "./assist.ts";
 import { DESIGN_CHOICES, describeTopic, type Topic } from "./catalog.ts";
 import type { DesignOptions } from "./core/plan.ts";
-import { type DeviceType } from "./core/sizes.ts";
+import { STORE_LIMITS, type DeviceType } from "./core/sizes.ts";
 import { VARIATIONS } from "./core/styles.ts";
 import { FrondFrameError, toFrondFrameError } from "./errors.ts";
 import { exportSet } from "./export.ts";
-import { listPictures, readPicture } from "./files.ts";
-import { chooseFolder, readLanguage, readStyle, type Project } from "./project.ts";
+import { insidePath, listPictures, readPicture } from "./files.ts";
+import { chooseFolder, readLanguage, readSize, readStyle, type Project } from "./project.ts";
 import { Ai, configuredProviders, type AiOptions } from "./providers.ts";
+import { defaultFontCacheDir, DiskFontCache, Renderer } from "./render.ts";
+import { hasTranslation, sameShape } from "./set.ts";
 import { serverCommand, serverLine, startCommand } from "./start.ts";
 import { Studio } from "./studio.ts";
 import { VERSION } from "./version.ts";
@@ -188,25 +190,34 @@ sizes, layouts. With --screen it changes that one picture and nothing else.
 
 Options
   --screen <n>         1 is the first picture
+  --size <WxH>         Target store size for this edit (for another aspect ratio)
   --reset              Take back what was changed on --screen, so that it
                        follows the plan again. Needs no key
 ${MODEL_HELP}`,
-  options: { screen: { type: "string" }, reset: { type: "boolean" }, ...MODEL_OPTIONS },
+  options: { screen: { type: "string" }, size: { type: "string" }, reset: { type: "boolean" }, ...MODEL_OPTIONS },
   run: async (context, values, words) => {
     const { studio, cwd, note, out } = context;
     const at = oneProject(words);
     const request = words.slice(1).join(" ").trim();
     const screen = whole(values.screen, "screen", 1, 10);
+    const sizeText = text(values.size);
+    const targetSize = sizeText ? readSize(sizeText) : undefined;
     if (values.reset) {
       if (!screen || request) throw new UsageError("--reset goes with --screen and nothing else, such as --screen 2 --reset.");
       return studio.within(
         at,
         async (project) => {
-          await studio.writeScreen(project, screen, null);
-          const drawing = await studio.draw(project, { only: [screen] });
-          drawing.screens.forEach(({ file }) => out(near(cwd, file)));
-          note(`Screen ${screen} follows the plan again.`);
-          advise(context, drawing.warnings);
+          await studio.writeScreen(project, screen, null, targetSize);
+          const designSize = readSize(project.data.dimensions);
+          if (!targetSize || sameShape(targetSize, designSize)) {
+            const drawing = await studio.draw(project, { only: [screen] });
+            drawing.screens.forEach(({ file }) => out(near(cwd, file)));
+            advise(context, drawing.warnings);
+          } else {
+            const rendered = await studio.render(project, { size: targetSize, only: [screen] });
+            advise(context, rendered.warnings);
+          }
+          note(`Screen ${screen}${targetSize ? ` (${targetSize.dimensions})` : ""} follows the plan again.`);
           return 0;
         },
         cwd
@@ -219,12 +230,18 @@ ${MODEL_HELP}`,
         const ai = openAi(context, values);
         await studio.renderer.browser();
         note(`${ai.providerName}, ${ai.modelFor("edit")}: changing ${screen ? `screen ${screen}` : "the set"}.`);
-        const { reply, changed, notes } = await editWithModel(studio, project, ai, request, { screen });
+        const { reply, changed, notes } = await editWithModel(studio, project, ai, request, { screen, size: targetSize });
         if (reply) note(reply);
         if (changed.length > 0) {
-          const drawing = await studio.draw(project, { only: changed });
-          drawing.screens.forEach(({ file }) => out(near(cwd, file)));
-          advise(context, [...notes, ...drawing.warnings]);
+          const designSize = readSize(project.data.dimensions);
+          if (targetSize && !sameShape(targetSize, designSize)) {
+            const rendered = await studio.render(project, { size: targetSize, only: changed });
+            advise(context, [...notes, ...rendered.warnings]);
+          } else {
+            const drawing = await studio.draw(project, { only: changed });
+            drawing.screens.forEach(({ file }) => out(near(cwd, file)));
+            advise(context, [...notes, ...drawing.warnings]);
+          }
           await noteOpenTranslations(context, project);
         } else note("Nothing was changed.");
         note(`Used: ${ai.describeUsage()}.`);
@@ -239,7 +256,7 @@ const noteOpenTranslations = async ({ studio, note }: Context, project: Project)
   const languages = Object.keys(project.data.translations);
   if (languages.length === 0) return;
   const texts = await studio.texts(project);
-  const open = languages.filter((language) => texts.some(({ text: source }) => !project.data.translations[language]![source]));
+  const open = languages.filter((language) => texts.some(({ text: source }) => !hasTranslation(project.data.translations[language]!, source)));
   if (open.length > 0) note(`Note: The words changed. Translate again with: ${startCommand()} translate "${project.folder}" --languages "${open.join(",")}"`);
 };
 
@@ -427,12 +444,85 @@ ${JSON.stringify({ mcpServers: { frondframe: serverCommand() } }, null, 2).repla
   },
 };
 
+const validate: Command = {
+  summary: "Check a project without starting a browser",
+  usage: "frondframe validate <project> [--strict]",
+  help: `Checks frondframe.json, screenshot files, plan completeness, translations
+and store limits. Needs no browser and no API key.
+
+Options
+  --strict             Fail on warnings as well as errors`,
+  options: { strict: { type: "boolean" } },
+  run: async ({ studio, cwd, out, note }, values, words) => {
+    const at = oneProject(words);
+    return studio.within(
+      at,
+      async (project) => {
+        const { folder, data } = project;
+        const size = readSize(data.dimensions);
+        const errors: string[] = [];
+        const warnings: string[] = [];
+
+        for (const [index, rel] of data.screenshots.entries()) {
+          try {
+            const pic = await readPicture(await insidePath(folder, rel));
+            if (pic.info.width < size.width * 0.55) {
+              warnings.push(`Screenshot ${index + 1} (${rel}) is only ${pic.info.width} px wide and may look soft at ${size.dimensions}.`);
+            }
+          } catch (error) {
+            errors.push(`Screenshot ${index + 1} (${rel}): ${toFrondFrameError(error).message}`);
+          }
+        }
+        for (const [lang, list] of Object.entries(data.localizedScreenshots)) {
+          for (const [index, rel] of list.entries()) {
+            if (!rel) continue;
+            try {
+              await readPicture(await insidePath(folder, rel));
+            } catch (error) {
+              errors.push(`Localized screenshot ${lang} #${index + 1} (${rel}): ${toFrondFrameError(error).message}`);
+            }
+          }
+        }
+
+        const limits = STORE_LIMITS[size.store];
+        const count = data.screenshots.length;
+        if (count < limits.min) warnings.push(`Store asks for at least ${limits.min} screenshots, this set has ${count}.`);
+        if (count > limits.max) warnings.push(`Store takes at most ${limits.max} screenshots, screens ${limits.max + 1} to ${count} would be skipped.`);
+
+        if (!data.plan) {
+          errors.push("The project has no plan yet.");
+        } else {
+          if (data.plan.screens.length !== count) errors.push(`Plan has ${data.plan.screens.length} screens, but there are ${count} screenshots.`);
+          const expectedTexts: string[] = [];
+          data.plan.screens.forEach((screen, index) => {
+            if (!data.options.noText && !screen.headline) warnings.push(`Screen ${index + 1} has no headline.`);
+            if (screen.headline) expectedTexts.push(screen.headline);
+            if (screen.subheadline) expectedTexts.push(screen.subheadline);
+          });
+          for (const [language, dict] of Object.entries(data.translations)) {
+            const missing = expectedTexts.filter((entry) => !hasTranslation(dict, entry));
+            if (missing.length > 0) warnings.push(`Missing ${language} translation for: ${missing.slice(0, 4).map((s) => `"${s}"`).join(", ")}${missing.length > 4 ? ", …" : ""}.`);
+          }
+        }
+
+        for (const error of errors) note(`Error: ${error}`);
+        for (const warning of warnings) note(`Warning: ${warning}`);
+        const languages = [data.language, ...Object.keys(data.translations)].length;
+        if (errors.length === 0) out(`Valid: ${count} ${count === 1 ? "screen" : "screens"}, ${size.dimensions}, ${languages} ${languages === 1 ? "language" : "languages"}, ${warnings.length} ${warnings.length === 1 ? "warning" : "warnings"}.`);
+        return errors.length > 0 || (values.strict && warnings.length > 0) ? 1 : 0;
+      },
+      cwd
+    );
+  },
+};
+
 const COMMANDS: Record<string, Command> = {
   mcp,
   generate,
   edit,
   translate,
   render,
+  validate,
   sizes: topic("sizes", "List the sizes the stores accept"),
   styles: topic("styles", "List the design styles"),
   layouts: topic("layouts", "List the layouts of a screen"),
@@ -441,7 +531,7 @@ const COMMANDS: Record<string, Command> = {
   doctor,
   "install-browser": installBrowser,
 };
-const ALIASES: Record<string, string> = { export: "render", locales: "languages" };
+const ALIASES: Record<string, string> = { export: "render", locales: "languages", check: "validate" };
 
 const overview = (): string => `FrondFrame ${VERSION}
 Turns screenshots of a mobile app into App Store and Google Play pictures.
@@ -484,7 +574,9 @@ export const run = async (argv: string[], surroundings: Surroundings = {}): Prom
   }
 
   // The server keeps the browser for a while, so a second request does not wait for it again.
-  const studio = surroundings.studio ?? new Studio({ env, log: note, idleMs: command === mcp ? 5 * 60_000 : 0 });
+  const fontCache = env.FRONDFRAME_NO_FONT_CACHE === "1" ? undefined : new DiskFontCache(defaultFontCacheDir(env));
+  const renderer = surroundings.studio ? undefined : new Renderer({ env, log: note, idleMs: command === mcp ? 5 * 60_000 : 0, ...(fontCache ? { fontCache } : {}) });
+  const studio = surroundings.studio ?? new Studio({ env, log: note, renderer });
   try {
     let parsed;
     try {

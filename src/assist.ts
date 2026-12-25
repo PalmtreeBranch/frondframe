@@ -54,8 +54,8 @@ export const planWithModel = async (
 /** The words are saved and exported as this language, so the model must not choose another one. */
 export const languageDirection = (language: string): { direction: string } => ({ direction: `Write every headline and second line in ${languageName(language)}.` });
 
-const editScreen = async (studio: Studio, project: Project, ai: Ai, screen: number, request: string, signal?: AbortSignal): Promise<void> => {
-  const { html, size } = await studio.readScreen(project, screen);
+const editScreen = async (studio: Studio, project: Project, ai: Ai, screen: number, request: string, signal?: AbortSignal, targetSize?: ReturnType<typeof findStoreSize>): Promise<void> => {
+  const { html, size } = await studio.readScreen(project, screen, targetSize);
   const prompt = editPrompt({ request, html, canvasWidth: size.width, canvasHeight: size.height });
   let problem: unknown;
   for (let attempt = 0; attempt < 2; attempt += 1) {
@@ -63,7 +63,7 @@ const editScreen = async (studio: Studio, project: Project, ai: Ai, screen: numb
     if (answer.cutOff) problem = new FrondFrameError("bad_answer", `${ai.modelFor("edit")} stopped in the middle of its answer.`, "Try again, or choose another model.");
     else {
       try {
-        return await studio.writeScreen(project, screen, answer.text);
+        return await studio.writeScreen(project, screen, answer.text, targetSize);
       } catch (error) {
         if (!(error instanceof FrondFrameError) || !["bad_html", "device_missing"].includes(error.code)) throw error;
         problem = new FrondFrameError("bad_answer", `${ai.modelFor("edit")} did not return a usable screen. ${error.message}`, "Say it in other words, or choose another model.");
@@ -82,11 +82,17 @@ export type EditResult = {
 };
 
 /** Changes one screen when a number is given. Without one the request is about the whole set and goes through its plan. */
-export const editWithModel = async (studio: Studio, project: Project, ai: Ai, request: string, { screen, signal }: { screen?: number; signal?: AbortSignal } = {}): Promise<EditResult> => {
+export const editWithModel = async (
+  studio: Studio,
+  project: Project,
+  ai: Ai,
+  request: string,
+  { screen, size: targetSize, signal }: { screen?: number; size?: ReturnType<typeof findStoreSize>; signal?: AbortSignal } = {}
+): Promise<EditResult> => {
   const { data } = project;
   if (!request.trim()) throw new FrondFrameError("no_request", "The request is empty.", "Say what should be different.");
   if (screen !== undefined) {
-    await editScreen(studio, project, ai, screen, request, signal);
+    await editScreen(studio, project, ai, screen, request, signal, targetSize);
     return { reply: "", changed: [screen], notes: [] };
   }
 
