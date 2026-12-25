@@ -23,6 +23,10 @@ export type DocumentOptions = {
   frameId?: string;
   /** Lets only the scripts of this document run, whatever the screen holds. For pages that share an origin with an app. */
   nonce?: string;
+  /** Target origin for the FF_READY postMessage. Defaults to "*" for srcdoc/opaque-origin iframes. */
+  parentOrigin?: string;
+  /** Allow external http(s) image URLs in the nonced CSP. Defaults to false (data: and blob: only). */
+  allowExternalImages?: boolean;
 };
 
 /** Older screens are styled with Tailwind classes; new ones only use inline styles. */
@@ -223,25 +227,26 @@ async function settle(){
 window.__ff={frameId:cfg.frameId,settle:settle,fit:fit,canvas:canvas,configure:function(next){cfg=next}};
 window.__ffReady=settle().then(function(report){
   window.__ffReport=report;
-  try{if(window.parent!==window)window.parent.postMessage(report,'*')}catch(e){}
+  try{if(window.parent!==window)window.parent.postMessage(report,cfg.parentOrigin||'*')}catch(e){}
   return report;
 });
 })();`;
 
 const COMPLEX_SCRIPT_FONT = /^Noto (?:Sans (?!JP|KR|SC|TC|HK$).+|Nastaliq)/;
 
-const CONTENT_POLICY =
-  "default-src 'none'; script-src 'nonce-NONCE'; style-src 'unsafe-inline' https://fonts.googleapis.com; " +
-  "font-src https://fonts.gstatic.com data:; img-src * data: blob:";
+const buildContentPolicy = (nonce: string, allowExternalImages: boolean): string =>
+  `default-src 'none'; script-src 'nonce-${escapeAttr(nonce)}'; style-src 'unsafe-inline' https://fonts.googleapis.com; ` +
+  `font-src https://fonts.gstatic.com data:; img-src ${allowExternalImages ? "* " : ""}data: blob:; base-uri 'none'; form-action 'none'`;
 
 const escapeAttr = (value: string): string => value.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
 
-export const runtimeConfig = ({ html, tailwindUrl, locale, frameId }: DocumentOptions) => {
+export const runtimeConfig = ({ html, tailwindUrl, locale, frameId, parentOrigin }: DocumentOptions) => {
   const entry = locale ? findLocale(locale) : undefined;
   return {
     tailwind: Boolean(tailwindUrl) && usesClasses(html),
     fonts: fontsInHtml(html),
     frameId: frameId ?? "",
+    parentOrigin: parentOrigin ?? "*",
     locale: entry
       ? {
           tag: entry.tag,
@@ -273,7 +278,7 @@ export const buildScreenDocument = (options: DocumentOptions): string => {
 <html lang="${escapeAttr(config.locale?.tag ?? "en")}">
 <head>
 <meta charset="utf-8">
-${options.nonce ? `<meta http-equiv="Content-Security-Policy" content="${CONTENT_POLICY.replace("NONCE", escapeAttr(options.nonce))}">` : ""}
+${options.nonce ? `<meta http-equiv="Content-Security-Policy" content="${buildContentPolicy(options.nonce, Boolean(options.allowExternalImages))}">` : ""}
 <meta name="viewport" content="width=${width}">
 <style>${RESET}
 body{background:${background}}</style>

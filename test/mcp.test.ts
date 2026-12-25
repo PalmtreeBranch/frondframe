@@ -203,6 +203,11 @@ test("generate_set works on the person's own key", async (t) => {
   assert.equal(answer.pictures.length, 1);
   assert.equal(model.prompts[0]!.images, 3);
   assert.match(model.prompts[0]!.user, /English \(US\)/);
+
+  const noBrowserModel = fakeModel(() => EXAMPLE_PLAN);
+  const broken = await connect(t, { base: await tempFolder(t), env: { AI_GATEWAY_API_KEY: "vck_topsecret", FRONDFRAME_BROWSER: "/no/such/browser" }, createAi: noBrowserModel.createAi });
+  assert.equal((await broken.problem("generate_set", { screenshots: [SHOTS], brief: "A plant app.", folder: "set" })).error, "browser_not_started");
+  assert.equal(noBrowserModel.prompts.length, 0);
 });
 
 /** The program itself, as an assistant starts it. */

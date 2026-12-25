@@ -16,7 +16,7 @@ import { listPictures, MAX_PICTURES } from "./files.ts";
 import { previews } from "./preview.ts";
 import { chooseFolder, languageName, readLanguage, readSize, readStyle, type Project } from "./project.ts";
 import { Ai, configuredProviders } from "./providers.ts";
-import { sameShape } from "./set.ts";
+import { hasTranslation, sameShape } from "./set.ts";
 import { Studio, type Drawing } from "./studio.ts";
 import { VERSION } from "./version.ts";
 
@@ -308,7 +308,7 @@ export const createServer = ({ studio: given, env = process.env, base = env.CLAU
           const { notes: warnings, stale } = await studio.changePlan(set, { changes, options, order });
           const translated = Object.keys(set.data.translations);
           const texts = translated.length > 0 ? await studio.texts(set) : [];
-          const open = translated.filter((language) => texts.some(({ text }) => !set.data.translations[language]![text]));
+          const open = translated.filter((language) => texts.some(({ text }) => !hasTranslation(set.data.translations[language]!, text)));
           return drawn(
             await studio.draw(set),
             "Drawn again.",
@@ -469,17 +469,29 @@ export const createServer = ({ studio: given, env = process.env, base = env.CLAU
       studio.within(
         at,
         async (set) => {
-          const result = await exportSet(studio, set, { sizes, languages, out: folder, base, onStep: progress(extra) });
           const design = findStoreSize(set.data.dimensions)!;
-          // Another shape is laid out anew, so it deserves a look.
-          const reshaped = [...new Map(result.groups.filter((group) => !sameShape(group.size, design)).map((group) => [group.size.id, group.size])).values()].slice(0, 2);
-          const pictures = await Promise.all(reshaped.map(async (size) => previews(studio.renderer, (await studio.render(set, { size })).screens.map(({ png }) => png))));
+          // Another shape is laid out anew, so capture its PNGs during export for previewing.
+          const captured = new Map<string, { label: string; pngs: Uint8Array[] }>();
+          const result = await exportSet(studio, set, {
+            sizes,
+            languages,
+            out: folder,
+            base,
+            onStep: progress(extra),
+            onRendered: ({ size, language, screens }) => {
+              if (!sameShape(size, design) && language === set.data.language && !captured.has(size.id) && captured.size < 2) {
+                captured.set(size.id, { label: size.dimensions, pngs: screens.map(({ png }) => png) });
+              }
+            },
+          });
+          const reshaped = [...captured.values()];
+          const pictures = await Promise.all(reshaped.map(({ pngs }) => previews(studio.renderer, pngs)));
           const total = result.groups.reduce((sum, group) => sum + group.files.length, 0);
           return say(
             lines(
               `${total} files in ${result.folder}:\n${bullets(result.groups.map((group) => `${group.size.label}, ${group.size.dimensions}, ${languageName(group.language)}: ${group.files.length} files in ${path.relative(result.folder, group.folder)}`))}`,
               notes(result.warnings),
-              reshaped.length > 0 && `The preview shows ${reshaped.map((size) => size.dimensions).join(" and ")}, which has another shape than the design.`,
+              reshaped.length > 0 && `The preview shows ${reshaped.map(({ label }) => label).join(" and ")}, which has another shape than the design.`,
               total > 0 && "The files are PNG without transparency, as the stores ask. They can be uploaded by hand, or with fastlane deliver and supply from this folder."
             ),
             pictures.flat()
@@ -504,6 +516,8 @@ export const createServer = ({ studio: given, env = process.env, base = env.CLAU
       },
       answer(async ({ screenshots, brief, device, dimensions, style, options, language, folder, model }, extra) => {
         const ai = createAi ? createAi({ model }) : new Ai({ env, model, log });
+        // Nobody should pay for a plan that can't be drawn afterwards.
+        await studio.renderer.browser();
         const report = progress(extra);
         report("Reading the screenshots", 0, 3);
         const { project: created, warnings } = await studio.create({ screenshots, brief, device, dimensions, options: designOptions(style, options), language, out: folder, base });

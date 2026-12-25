@@ -107,3 +107,20 @@ test("no text means no text box", () => {
   assert.ok(layouts.every((layout) => layout.text === null));
   assert.doesNotMatch(composeScreen(plan, 0, layouts[0]!, { noText: true }), /<h1|<p/);
 });
+
+test("avoidCropping shows the whole device on flip and noText screens", () => {
+  const short = { canvasWidth: 1080, canvasHeight: 1920, device: "android" as const };
+  const options = { avoidCropping: true, largeTypography: true };
+  const plan = normalizePlan(
+    { ...PLAN, size: { headline: 1.25, device: 1.25 }, screens: [{ ...PLAN.screens[0], layout: "flip", headline: "A very long headline that pushes the flip device up" }] },
+    1,
+    options
+  );
+  const [flip] = layoutPlan(plan, { ...short, options });
+  assert.ok(flip!.device.top >= 0, `flip top was ${flip!.device.top}`);
+  assert.ok(flip!.device.top + flip!.device.height <= flip!.text!.top, "flip overlaps text");
+
+  const noTextOptions = { avoidCropping: true, noText: true };
+  const [noTextFlip] = layoutPlan(normalizePlan({ ...PLAN, screens: [{ ...PLAN.screens[0], layout: "flip" }] }, 1, noTextOptions), { ...short, options: noTextOptions });
+  assert.ok(noTextFlip!.device.top >= 0 && noTextFlip!.device.top + noTextFlip!.device.height <= short.canvasHeight, "noText flip cropped");
+});

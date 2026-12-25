@@ -76,6 +76,8 @@ export type LayoutContext = {
   marker?: boolean;
   largeType?: boolean;
   noText?: boolean;
+  /** Show the whole device on every screen, including flip. */
+  avoidCropping?: boolean;
   /** Factors on top of the sizes below, see SetPlan. */
   size?: { headline: number; device: number };
 };
@@ -208,19 +210,23 @@ const place = (input: LayoutInput, context: LayoutContext, text: TextMetrics): S
 
   if (noText) {
     // Without text the device carries the whole screen.
-    const cropped = layout !== "full";
+    const cropped = layout !== "full" && !context.avoidCropping;
     const widest = W * Math.min(1, 0.9 * factor);
     width = Math.round(Math.min(widest, cropped ? widest : (H - bottomMargin * 2) / ratio));
     top = cropped ? Math.round(H * 0.07) : Math.round((H - width * ratio) / 2);
     left = Math.round((W - width) / 2);
   } else if (layout === "flip") {
     const bottom = textTop - gap;
-    const hidden = () => (width * ratio - bottom) / (width * ratio);
-    // A cut through the camera or the clock looks like a mistake: show the whole device, or cut clearly below it.
-    if (hidden() < CLEAR_CUT) {
-      const whole = Math.round(Math.min(width, (bottom - bottomMargin) / ratio));
-      width = whole >= W * 0.7 * Math.min(1, factor) ? whole : Math.round(Math.min(W * 0.94, bottom / ((1 - CLEAR_CUT) * ratio)));
-      if (hidden() < CLEAR_CUT - 0.01) width = whole;
+    if (context.avoidCropping) {
+      width = Math.max(1, Math.floor(Math.min(width, (bottom - bottomMargin) / ratio)));
+    } else {
+      const hidden = () => (width * ratio - bottom) / (width * ratio);
+      // A cut through the camera or the clock looks like a mistake: show the whole device, or cut clearly below it.
+      if (hidden() < CLEAR_CUT) {
+        const whole = Math.round(Math.min(width, (bottom - bottomMargin) / ratio));
+        width = whole >= W * 0.7 * Math.min(1, factor) ? whole : Math.round(Math.min(W * 0.94, bottom / ((1 - CLEAR_CUT) * ratio)));
+        if (hidden() < CLEAR_CUT - 0.01) width = whole;
+      }
     }
     top = Math.round(bottom - width * ratio);
     left = Math.round((W - width) / 2);

@@ -34,12 +34,25 @@ test("nothing but design gets through", () => {
     <img src=x onerror=alert(1)><a href="javascript:alert(1)">link</a><form action="//evil.test"><input name=a></form>
     <svg><image href="https://evil.test/i.png"/><use href="https://evil.test/#a"/><use href="#ok"/><foreignObject><b>x</b></foreignObject><animate attributeName=href></animate></svg>
     <p style="background-image:image-set('https://evil.test/b.png' 1x)" class="bg-[url(https://evil.test/c.png)] text-red">text</p>
+    <p style="background-image:image-set(data:image/png;base64,AA== 1x, url(https://evil.test/track.png) 2x)">imgset</p>
+    <p style="background:image('data:image/png;base64,AA==', 'https://evil.test/fallback.png')">imgfn</p>
+    <p style="background:u\\72l(https://evil.test/esc.png);border-image:u/*x*/rl(https://evil.test/cmt.png)">esc</p>
+    <p style="background-image:url(data:image/png;base64,AA==)">safe-data</p>
     <ff-device></ff-device><object data="x"></object><math><mi>x</mi></math></div>`;
   const { html } = finishScreen(attack, base);
-  assert.doesNotMatch(html, /evil\.test|<script|<style|<iframe|onclick|onerror|javascript:|<form|<input|<object|foreignobject|<animate|<math|<image/i);
+  assert.doesNotMatch(html, /evil\.test|<script|<style|<iframe|onclick|onerror|javascript:|<form|<input|<object|foreignobject|<animate|<math|<image|u\\72l|u\/\*x\*\/rl/i);
   assert.match(html, /color:red/);
   assert.match(html, /href="#ok"/);
   assert.match(html, /class="text-red"/);
+  assert.match(html, /data:image\/png;base64,AA==/);
+});
+
+test("glass finish styles the background, device halo, and crop panel", () => {
+  const glass = make({}, { ...PLAN, finish: "glass" });
+  assert.match(glass[0]!.html, /radial-gradient/);
+  assert.match(glass[0]!.html, /backdrop-filter:blur/);
+  assert.match(glass[0]!.html, /border-radius:/);
+  assert.doesNotMatch(make({ noShadows: true }, { ...PLAN, finish: "glass" })[0]!.html, /box-shadow:/);
 });
 
 test("options are kept even if the drawing ignores them", () => {

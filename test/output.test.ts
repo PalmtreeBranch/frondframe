@@ -67,6 +67,10 @@ test("Tailwind is loaded for older screens only, and data cannot break out", () 
   const old = buildScreenDocument({ html: `<div class="p-4">x</div>`, width: 10, height: 20, tailwindUrl: "https://a.test/tw.js", frameId: "</script><b>" });
   assert.match(old, /<script src="https:\/\/a\.test\/tw\.js">/);
   assert.doesNotMatch(old, /<\/script><b>/);
+  const strict = buildScreenDocument({ html: `<div>x</div>`, width: 10, height: 20, tailwindUrl: null, nonce: "abc", parentOrigin: "https://app.example" });
+  assert.match(strict, /img-src data: blob:;/);
+  assert.match(strict, /"parentOrigin":"https:\/\/app\.example"/);
+  assert.match(buildScreenDocument({ html: `<div>x</div>`, width: 10, height: 20, tailwindUrl: null, nonce: "abc", allowExternalImages: true }), /img-src \* data: blob:;/);
 });
 
 test("the page loads exactly the fonts a screen uses", () => {
@@ -106,4 +110,21 @@ test("prompts are complete", () => {
   assert.match(editPrompt({ request: "Bigger", html: "<div></div>", element: "<p></p>", canvasWidth: 1, canvasHeight: 2 }).system, /One element is selected/);
   assert.match(translatePrompt([{ id: 1, kind: "headline", text: "Hi", budget: 14 }], "Swedish").user, /Svenska, sv/);
   assert.deepEqual([...readTranslations({ 1: " Hej ", 2: { text: "Då" }, 3: "", x: "nej", 4: 5 })], [[1, "Hej"], [2, "Då"]]);
+});
+
+test("JPEG EXIF orientation swaps dimensions for rotated portrait images", () => {
+  // Minimal JPEG with APP1 EXIF Orientation = 6 (rotate 90 CW) + SOF0 2000x1000 -> reported as 1000x2000.
+  const exifPayload = Buffer.concat([
+    Buffer.from("Exif\0\0", "ascii"),
+    Buffer.from("II", "ascii"),
+    Buffer.from([0x2a, 0x00, 0x08, 0x00, 0x00, 0x00]), // TIFF header, IFD0 at offset 8
+    Buffer.from([0x01, 0x00]), // 1 entry
+    Buffer.from([0x12, 0x01, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00]), // Orientation = 6
+    Buffer.from([0x00, 0x00, 0x00, 0x00]), // next IFD = 0
+  ]);
+  const app1Len = Buffer.alloc(2);
+  app1Len.writeUInt16BE(exifPayload.length + 2);
+  const sof0 = Buffer.from([0xff, 0xc0, 0x00, 0x11, 0x08, 0x03, 0xe8, 0x07, 0xd0, 0x03, 0x01, 0x11, 0x00, 0x02, 0x11, 0x00, 0x03, 0x11, 0x00]); // H=1000, W=2000
+  const jpeg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe1]), app1Len, exifPayload, sof0, Buffer.from([0xff, 0xd9])]);
+  assert.deepEqual(readImageInfo(jpeg), { type: "jpeg", width: 1000, height: 2000, alpha: false });
 });
