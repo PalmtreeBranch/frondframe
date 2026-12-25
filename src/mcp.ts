@@ -474,7 +474,9 @@ export const createServer = ({ studio: given, env = process.env, base = env.CLAU
           const warnings = await studio.translate(set, name, texts, screenshots, base);
           const drawing = await studio.draw(set, { language: name });
           const result = await drawn(drawing, `${name} is drawn.`, warnings, "Check that every line reads well and nothing is cramped. export_set includes all languages.");
-          return preview ? result : { content: result.content.slice(0, 1) };
+          return preview
+            ? result
+            : { content: result.content.slice(0, 1), ...(result.structuredContent ? { structuredContent: result.structuredContent } : {}) };
         },
         base
       )
@@ -625,7 +627,12 @@ export const createServer = ({ studio: given, env = process.env, base = env.CLAU
     { title: "Project plan", description: "Reads frondframe.json for an existing project folder (URL-encoded path).", mimeType: "application/json" },
     async (resourceUri, variables) => {
       const raw = Array.isArray(variables.folder) ? variables.folder[0] : variables.folder;
-      const folder = decodeURIComponent(String(raw ?? ""));
+      let folder: string;
+      try {
+        folder = decodeURIComponent(String(raw ?? ""));
+      } catch {
+        throw new FrondFrameError("bad_path", `"${String(raw ?? "")}" is not a valid URL-encoded project path.`, "Encode the folder path with encodeURIComponent().");
+      }
       const opened = await studio.store.open(folder, base);
       return { contents: [{ uri: resourceUri.href, mimeType: "application/json", text: JSON.stringify(opened.data, null, 2) }] };
     }

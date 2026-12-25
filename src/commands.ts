@@ -605,6 +605,18 @@ Options
           errors.push("The project has no plan yet.");
         } else {
           if (data.plan.screens.length !== count) errors.push(`Plan has ${data.plan.screens.length} screens, but there are ${count} screenshots.`);
+          for (const [role, rel] of [
+            ["displayFile", data.plan.fonts.displayFile],
+            ["textFile", data.plan.fonts.textFile],
+          ] as const) {
+            if (!rel) continue;
+            try {
+              if (studio.store.readBytes) await studio.store.readBytes(folder, rel);
+              else await insidePath(folder, rel);
+            } catch (error) {
+              errors.push(`Custom font ${role} (${rel}): ${toFrondFrameError(error).message}`);
+            }
+          }
           const expectedTexts: string[] = [];
           if (!data.options.noText) {
             data.plan.screens.forEach((screen, index) => {

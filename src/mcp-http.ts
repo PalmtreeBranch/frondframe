@@ -64,6 +64,28 @@ const readBearer = (req: IncomingMessage): string | null => {
   return match?.[1]?.trim() || null;
 };
 
+const CORS_HEADERS = {
+  "access-control-allow-methods": "POST, GET, DELETE, OPTIONS",
+  "access-control-allow-headers": "Authorization, Content-Type, MCP-Protocol-Version, Mcp-Method, Mcp-Name, Mcp-Session-Id",
+  "access-control-expose-headers": "WWW-Authenticate, MCP-Protocol-Version, Mcp-Session-Id",
+  "access-control-max-age": "86400",
+};
+
+const applyCors = (req: IncomingMessage, res: ServerResponse, token: string): boolean => {
+  const origin = req.headers.origin;
+  if (token) {
+    res.setHeader("access-control-allow-origin", "*");
+  } else {
+    if (!isAllowedHostHeader(req.headers.host) || !isAllowedOrigin(origin)) return false;
+    if (origin) {
+      res.setHeader("access-control-allow-origin", origin);
+      res.setHeader("vary", "Origin");
+    }
+  }
+  for (const [name, value] of Object.entries(CORS_HEADERS)) res.setHeader(name, value);
+  return true;
+};
+
 /**
  * Starts a stateless Streamable HTTP MCP server exposing `/mcp` and `/health`.
  * Requires a Bearer token whenever binding a non-loopback interface.
@@ -102,19 +124,27 @@ export const startMcpHttpServer = async (options: HttpMcpOptions = {}): Promise<
       return;
     }
 
+    if (!applyCors(req, res, token)) {
+      sendJson(res, 403, { error: "forbidden_origin", message: "Cross-origin or non-loopback requests are blocked without a token." });
+      return;
+    }
+
+    if (req.method === "OPTIONS") {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+
     if (token) {
       const provided = readBearer(req);
       if (!provided || !tokenMatches(token, provided)) {
         sendJson(res, 401, { error: "unauthorized", message: "Valid Bearer token required." }, { "www-authenticate": 'Bearer realm="frondframe"' });
         return;
       }
-    } else if (!isAllowedHostHeader(req.headers.host) || !isAllowedOrigin(req.headers.origin)) {
-      sendJson(res, 403, { error: "forbidden_origin", message: "Cross-origin or non-loopback requests are blocked without a token." });
-      return;
     }
 
     if (!["POST", "GET", "DELETE"].includes(req.method ?? "")) {
-      sendJson(res, 405, { error: "method_not_allowed", message: "Use POST, GET, or DELETE on /mcp." }, { allow: "POST, GET, DELETE" });
+      sendJson(res, 405, { error: "method_not_allowed", message: "Use POST, GET, DELETE, or OPTIONS on /mcp." }, { allow: "POST, GET, DELETE, OPTIONS" });
       return;
     }
 

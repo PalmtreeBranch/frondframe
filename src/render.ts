@@ -315,7 +315,8 @@ export class Renderer {
       page.on("pageerror", (error) => failures.push(error.message));
       await page.setViewportSize({ width, height });
       const head = `${buildCustomFontCss(customFonts)}${POLICY_MARK}`;
-      const document = buildScreenDocument({ html, width: canvasWidth, height: canvasHeight, scale, locale, tailwindUrl: null, head });
+      const excludeFonts = customFonts.map((font) => font.family);
+      const document = buildScreenDocument({ html, width: canvasWidth, height: canvasHeight, scale, locale, tailwindUrl: null, head, ...(excludeFonts.length > 0 ? { excludeFonts } : {}) });
       await page.setContent(lockDown(document), { waitUntil: "domcontentloaded", timeout: PAGE_TIMEOUT });
       const report = await page.evaluate(
         (limit) =>

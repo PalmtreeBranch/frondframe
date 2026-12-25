@@ -276,6 +276,13 @@ test("validate checks a project without a browser", async (t) => {
   await writeFile(file, JSON.stringify(data));
   const noTextOk = await call(["validate", "set", "--strict"], { cwd });
   assert.equal(noTextOk.code, 0, noTextOk.notes);
+
+  data.plan = { ...EXAMPLE_PLAN, fonts: { ...(EXAMPLE_PLAN.fonts as Record<string, unknown>), display: "BrandLocal", displayFile: "fonts/missing.woff2" } };
+  await writeFile(file, JSON.stringify(data));
+  const missingFont = await call(["validate", "set"], { cwd });
+  assert.equal(missingFont.code, 1);
+  assert.match(missingFont.notes, /Custom font displayFile/);
+  assert.doesNotMatch(missingFont.notes, /\n\s+at /);
 });
 
 test("render avoids double-rendering design size and edit --size manages aspect-ratio edits", async (t) => {

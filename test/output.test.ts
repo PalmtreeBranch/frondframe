@@ -78,6 +78,8 @@ test("the page loads exactly the fonts a screen uses", () => {
   assert.deepEqual(fontsInHtml(html), ["Bricolage Grotesque"]);
   assert.match(googleFontsUrl(["Bricolage Grotesque"])!, /family=Bricolage\+Grotesque/);
   assert.match(buildScreenDocument({ html, width: 1, height: 1, tailwindUrl: null, locale: "Arabic" }), /lang="ar/);
+  const noBricolage = buildScreenDocument({ html, width: 1, height: 1, tailwindUrl: null, excludeFonts: ["Bricolage Grotesque", "Inter"] });
+  assert.doesNotMatch(noBricolage, /fonts\.googleapis\.com/);
   for (const font of FONT_LIBRARY) assert.ok(FONT_METRICS[font.family], `${font.family} has no measurements`);
 });
 

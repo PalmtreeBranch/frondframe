@@ -234,4 +234,7 @@ test("custom local font paths stay inside the project folder", async (t) => {
   data.plan.fonts.displayFile = "../../etc/brand.woff2";
   await writeFile(file, JSON.stringify(data));
   await assert.rejects(openProject(set), failsWith("outside_folder"));
+
+  const { FsProjectStore } = await import("../src/store.ts");
+  await assert.rejects(new FsProjectStore().readBytes(set, "fonts/missing.woff2"), failsWith("file_not_found"));
 });

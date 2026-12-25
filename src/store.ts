@@ -1,4 +1,5 @@
-import { stat } from "node:fs/promises";
+import { readFile, stat } from "node:fs/promises";
+import { FrondFrameError } from "./errors.ts";
 import { insidePath, readPicture, removeInside, writeInside, type Picture } from "./files.ts";
 import { chooseFolder, openProject, projectFolder, saveProject, SCREENSHOT_FOLDER, storePictures, type Project } from "./project.ts";
 
@@ -60,9 +61,12 @@ export class FsProjectStore implements ProjectStore {
   async readBytes(folder: string, relativePath: string): Promise<Uint8Array> {
     const file = await insidePath(folder, relativePath);
     const details = await stat(file).catch(() => null);
-    if (!details?.isFile()) throw new Error(`File not found: ${relativePath}`);
-    if (details.size > MAX_FONT_BYTES) throw new Error(`Asset too large: ${relativePath}`);
-    const { readFile } = await import("node:fs/promises");
+    if (!details?.isFile()) {
+      throw new FrondFrameError("file_not_found", `Font file "${relativePath}" was not found inside the project.`, "Place the file inside the project folder or fix plan.fonts in frondframe.json.");
+    }
+    if (details.size > MAX_FONT_BYTES) {
+      throw new FrondFrameError("file_too_large", `Font file "${relativePath}" is larger than 8 MB.`, "Use a subsetted .woff2 file under 8 MB.");
+    }
     return readFile(file);
   }
 

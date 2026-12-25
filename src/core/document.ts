@@ -27,6 +27,8 @@ export type DocumentOptions = {
   parentOrigin?: string;
   /** Allow external http(s) image URLs in the nonced CSP. Defaults to false (data: and blob: only). */
   allowExternalImages?: boolean;
+  /** Font family names provided inline via @font-face; excluded from the Google Fonts stylesheet request. */
+  excludeFonts?: string[];
 };
 
 /** Older screens are styled with Tailwind classes; new ones only use inline styles. */
@@ -261,9 +263,11 @@ export const runtimeConfig = ({ html, tailwindUrl, locale, frameId, parentOrigin
 };
 
 /** The style sheet with every font a screen needs. */
-export const screenFontsUrl = ({ html, locale }: Pick<DocumentOptions, "html" | "locale">): string | null => {
+export const screenFontsUrl = ({ html, locale, excludeFonts }: Pick<DocumentOptions, "html" | "locale" | "excludeFonts">): string | null => {
   const script = locale ? findLocale(locale)?.font : undefined;
-  return googleFontsUrl(["Inter", ...fontsInHtml(html), ...(script ? [script] : [])]);
+  const skip = new Set((excludeFonts ?? []).map((name) => name.trim().toLowerCase()));
+  const wanted = ["Inter", ...fontsInHtml(html), ...(script ? [script] : [])].filter((name) => !skip.has(name.trim().toLowerCase()));
+  return wanted.length > 0 ? googleFontsUrl(wanted) : null;
 };
 
 export const buildScreenDocument = (options: DocumentOptions): string => {

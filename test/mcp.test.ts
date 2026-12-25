@@ -329,13 +329,26 @@ test("Streamable HTTP MCP serves /health, enforces Bearer token and Origin guard
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
   });
   assert.equal(okList.status, 200);
+  assert.equal(okList.headers.get("access-control-allow-origin"), "*");
+  assert.match(okList.headers.get("access-control-expose-headers") ?? "", /WWW-Authenticate/);
   const listText = await okList.text();
   assert.match(listText, /"design_brief"/);
   assert.match(listText, /"export_set"/);
 
-  // Unauthenticated loopback mode rejects cross-origin browser requests
+  const preflightAuthed = await fetch(authed.url, { method: "OPTIONS", headers: { origin: "https://claude.ai" } });
+  assert.equal(preflightAuthed.status, 204);
+  assert.equal(preflightAuthed.headers.get("access-control-allow-origin"), "*");
+  assert.match(preflightAuthed.headers.get("access-control-allow-headers") ?? "", /Authorization/);
+
+  // Unauthenticated loopback mode rejects cross-origin browser requests and reflects allowed loopback origins
   const local = await startMcpHttpServer({ host: "127.0.0.1", port: 0, env: {} });
   t.after(() => local.close());
+  const evilPreflight = await fetch(local.url, { method: "OPTIONS", headers: { origin: "https://evil.example" } });
+  assert.equal(evilPreflight.status, 403);
+  const localPreflight = await fetch(local.url, { method: "OPTIONS", headers: { origin: "http://127.0.0.1:5173" } });
+  assert.equal(localPreflight.status, 204);
+  assert.equal(localPreflight.headers.get("access-control-allow-origin"), "http://127.0.0.1:5173");
+
   const evilOrigin = await fetch(local.url, {
     method: "POST",
     headers: { origin: "https://evil.example", "content-type": "application/json", accept: "application/json, text/event-stream" },
@@ -350,4 +363,13 @@ test("Streamable HTTP MCP serves /health, enforces Bearer token and Origin guard
   });
   assert.equal(okLocal.status, 200);
   assert.match(await okLocal.text(), /1320x2868/);
+
+  // Bad percent-encoding on project-plan resource returns JSON-RPC error instead of unhandled crash
+  const badUri = await fetch(local.url, {
+    method: "POST",
+    headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "resources/read", params: { uri: "frondframe://project/%E0%A4%A/plan" } }),
+  });
+  assert.equal(badUri.status, 200);
+  assert.match(await badUri.text(), /not a valid URL-encoded project path/);
 });
