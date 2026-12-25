@@ -182,6 +182,7 @@ const cleanElement = (element: HtmlElement): HtmlElement => {
     const lower = name.toLowerCase();
     if (lower.startsWith("on") || ["srcdoc", "srcset", "ping", "action", "formaction", "target", "background"].includes(lower)) return [];
     if (lower === "href" || lower === "xlink:href") return value.trim().startsWith("#") ? [[name, value]] : [];
+    if (lower === "src") return isSafeUrlTarget(value) ? [[name, value]] : [];
     if (lower === "style") {
       const style = formatStyle(parseStyle(value).filter(([, entry]) => !hasUnsafeUrl(entry)));
       return style ? [[name, style]] : [];
@@ -267,6 +268,7 @@ const fillDevice = (slot: HtmlElement, context: ScreenContext): HtmlNode[] => {
   const rotate = Math.max(-30, Math.min(30, planned?.rotate ?? numberAttr(slot, "rotate") ?? 0));
   const tone: FrameTone = getAttr(slot, "tone") === "silver" ? "silver" : "black";
   const shadow = !context.options?.noShadows && getAttr(slot, "shadow") !== "off";
+  const glass = getAttr(slot, "glass") === "on";
   return parseHtml(
     buildDeviceFrame({
       device: context.device,
@@ -275,6 +277,7 @@ const fillDevice = (slot: HtmlElement, context: ScreenContext): HtmlNode[] => {
       imageAspect: context.imageAspect,
       tone,
       shadow,
+      glass,
       extraAttrs: carriedAttrs(slot),
       extraStyle: [
         ...placement(planned?.left ?? numberAttr(slot, "left"), planned?.top ?? numberAttr(slot, "top"), rotate, 10),
@@ -506,6 +509,7 @@ export const foldScreen = (html: string): FoldedScreen => {
               rotate: degrees(style),
               tone: getAttr(element, "data-ff-tone") ?? null,
               shadow: getAttr(element, "data-ff-shadow") === "off" ? "off" : null,
+              glass: getAttr(element, "data-ff-glass") === "on" ? "on" : null,
             },
             extraStyle(style, true)
           )

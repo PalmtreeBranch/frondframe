@@ -269,4 +269,49 @@ test("validate checks a project without a browser", async (t) => {
   const noPlan = await call(["check", "set"], { cwd });
   assert.equal(noPlan.code, 1);
   assert.match(noPlan.notes, /no plan yet/);
+
+  data.plan = EXAMPLE_PLAN;
+  data.options = { noText: true };
+  data.translations = { German: {} };
+  await writeFile(file, JSON.stringify(data));
+  const noTextOk = await call(["validate", "set", "--strict"], { cwd });
+  assert.equal(noTextOk.code, 0, noTextOk.notes);
+});
+
+test("render avoids double-rendering design size and edit --size manages aspect-ratio edits", async (t) => {
+  const studio = await studioFor(t);
+  if (!studio) return;
+  const cwd = await exampleIn(t);
+
+  // Verify default render only renders (1320x2868, en-US) once.
+  const calls: string[] = [];
+  const origRender = studio.render.bind(studio);
+  studio.render = (async (project, opts) => {
+    calls.push(`${opts?.size?.dimensions ?? project.data.dimensions}:${opts?.language ?? project.data.language}`);
+    return origRender(project, opts);
+  }) as typeof studio.render;
+  try {
+    const res = await call(["render", "set"], { studio, cwd });
+    assert.equal(res.code, 0, res.notes);
+    assert.equal(calls.filter((entry) => entry === "1320x2868:en-US").length, 1, `unexpected calls: ${calls.join(", ")}`);
+  } finally {
+    studio.render = origRender;
+  }
+
+  // --size without --screen is rejected.
+  assert.equal((await call(["edit", "set", "--size", "1206x2622", "move"])).code, 2);
+
+  // Android project: edit and reset a 1080x2400 override separately from 1080x1920 design size.
+  const file = path.join(cwd, "set/frondframe.json");
+  const android = JSON.parse(await readFile(file, "utf8"));
+  android.device = "android";
+  android.dimensions = "1080x1920";
+  await writeFile(file, JSON.stringify(android));
+  const model = fakeModel(({ user }) => /<div[\s\S]*<\/div>/.exec(user)![0].replace("Three plants are thirsty today", "Tall variant"));
+  const edited = await call(["edit", "set", "--screen", "1", "--size", "1080x2400", "tall text"], { studio, cwd, createAi: model.createAi });
+  assert.equal(edited.code, 0, edited.notes);
+  assert.equal(JSON.parse(await readFile(file, "utf8")).edits[0].dimensions, "1080x2400");
+  const reset = await call(["edit", "set", "--screen", "1", "--size", "1080x2400", "--reset"], { studio, cwd });
+  assert.equal(reset.code, 0, reset.notes);
+  assert.deepEqual(JSON.parse(await readFile(file, "utf8")).edits, []);
 });

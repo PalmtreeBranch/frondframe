@@ -47,12 +47,25 @@ test("nothing but design gets through", () => {
   assert.match(html, /data:image\/png;base64,AA==/);
 });
 
-test("glass finish styles the background, device halo, and crop panel", () => {
+test("glass finish adds rounded frosted halo around device without shrinking border-box and round-trips", () => {
   const glass = make({}, { ...PLAN, finish: "glass" });
   assert.match(glass[0]!.html, /radial-gradient/);
-  assert.match(glass[0]!.html, /backdrop-filter:blur/);
-  assert.match(glass[0]!.html, /border-radius:/);
-  assert.doesNotMatch(make({ noShadows: true }, { ...PLAN, finish: "glass" })[0]!.html, /box-shadow:/);
+  assert.match(glass[0]!.html, /data-ff-glass="on"/);
+  assert.match(glass[0]!.html, /data-ff-glass-halo="true" style="[^"]*border-radius:[^"]*backdrop-filter:blur/);
+  assert.doesNotMatch(glass[0]!.html, /data-ff-device-frame="iphone"[^>]*style="[^"]*\bborder:/);
+  const folded = foldScreen(glass[0]!.html);
+  assert.match(folded.html, /<ff-device[^>]*glass="on"/);
+  assert.equal(finishEdit(folded.html, glass[0]!.html, base).html, glass[0]!.html);
+  const noShadow = make({ noShadows: true }, { ...PLAN, finish: "glass" })[0]!.html;
+  assert.doesNotMatch(noShadow, /box-shadow:/);
+});
+
+test("sanitizeNodes strips external img src while preserving safe data:image src", async () => {
+  const { sanitizeNodes } = await import("../src/core/finish.ts");
+  const { serializeHtml } = await import("../src/core/html.ts");
+  const cleaned = serializeHtml(sanitizeNodes(parseHtml('<img src="https://evil.test/x.png"><img src="data:image/png;base64,AA==">')));
+  assert.doesNotMatch(cleaned, /evil\.test/);
+  assert.match(cleaned, /src="data:image\/png;base64,AA=="/);
 });
 
 test("options are kept even if the drawing ignores them", () => {

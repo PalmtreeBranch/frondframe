@@ -149,15 +149,12 @@ export const composeScreen = (plan: SetPlan, index: number, layout: ScreenLayout
   const { width: W, height: H } = layout.canvas;
   const { finish } = plan;
 
-  const glassTint = screen.tone === "deep" ? 0.16 : 0.32;
   const deviceStyle =
     finish === "outline"
       ? `filter:drop-shadow(${Math.round(W * 0.016)}px ${Math.round(W * 0.016)}px 0 ${mix(colors.ink, "#000000", 0.3)})`
       : finish === "glow" && !options.noShadows
         ? `filter:drop-shadow(0 0 ${Math.round(W * 0.06)}px ${withAlpha(colors.accent, 0.45)})`
-        : finish === "glass"
-          ? `border:${Math.max(4, Math.round(W * 0.012))}px solid ${withAlpha("#ffffff", glassTint)};border-radius:${Math.round(W * 0.135)}px;background:${withAlpha("#ffffff", glassTint * 0.5)};backdrop-filter:blur(${Math.round(W * 0.02)}px);-webkit-backdrop-filter:blur(${Math.round(W * 0.02)}px)${options.noShadows ? "" : `;box-shadow:0 ${Math.round(W * 0.024)}px ${Math.round(W * 0.06)}px ${withAlpha(plan.palette.deep, 0.22)}`}`
-          : "";
+        : "";
   const cropStyle =
     finish === "outline"
       ? `border:${Math.round(W * 0.007)}px solid ${colors.ink};box-shadow:${Math.round(W * 0.014)}px ${Math.round(W * 0.014)}px 0 ${colors.ink}`
@@ -189,7 +186,7 @@ export const composeScreen = (plan: SetPlan, index: number, layout: ScreenLayout
     );
   }
 
-  parts.push(`<ff-device tone="${screen.frame}"${deviceStyle ? ` style="${deviceStyle}"` : ""}></ff-device>`);
+  parts.push(`<ff-device tone="${screen.frame}"${finish === "glass" ? ' glass="on"' : ""}${deviceStyle ? ` style="${deviceStyle}"` : ""}></ff-device>`);
   if (layout.crop) parts.push(`<ff-crop${cropStyle ? ` style="${cropStyle}"` : ""}></ff-crop>`);
 
   return (

@@ -202,6 +202,7 @@ ${MODEL_HELP}`,
     const screen = whole(values.screen, "screen", 1, 10);
     const sizeText = text(values.size);
     const targetSize = sizeText ? readSize(sizeText) : undefined;
+    if (targetSize && !screen) throw new UsageError("--size goes with --screen, such as --screen 1 --size 1080x2400.");
     if (values.reset) {
       if (!screen || request) throw new UsageError("--reset goes with --screen and nothing else, such as --screen 2 --reset.");
       return studio.within(
@@ -327,17 +328,29 @@ Options
     return studio.within(
       oneProject(words),
       async (project) => {
-        await studio.draw(project);
+        const designSize = readSize(project.data.dimensions);
+        let savedDesign = false;
         const result = await exportSet(studio, project, {
           sizes: many(values.sizes),
           languages: many(values.languages),
           out: text(values.out),
           base: cwd,
           onStep: (message, done, total) => note(`${done + 1} of ${total}: ${message}`),
+          onRendered: async ({ language, size, screens }) => {
+            if (language === project.data.language && size.dimensions === designSize.dimensions && screens.length === project.data.screenshots.length) {
+              await studio.saveDrawing(project, language, screens);
+              savedDesign = true;
+            }
+          },
         });
+        const warnings = [...result.warnings];
+        if (!savedDesign) {
+          const drawing = await studio.draw(project);
+          warnings.push(...drawing.warnings);
+        }
         result.groups.forEach((group) => group.files.forEach((file) => out(near(cwd, file))));
-        advise(context, result.warnings);
-        return values.strict && result.warnings.length > 0 ? 1 : 0;
+        advise(context, warnings);
+        return values.strict && warnings.length > 0 ? 1 : 0;
       },
       cwd
     );
@@ -494,11 +507,13 @@ Options
         } else {
           if (data.plan.screens.length !== count) errors.push(`Plan has ${data.plan.screens.length} screens, but there are ${count} screenshots.`);
           const expectedTexts: string[] = [];
-          data.plan.screens.forEach((screen, index) => {
-            if (!data.options.noText && !screen.headline) warnings.push(`Screen ${index + 1} has no headline.`);
-            if (screen.headline) expectedTexts.push(screen.headline);
-            if (screen.subheadline) expectedTexts.push(screen.subheadline);
-          });
+          if (!data.options.noText) {
+            data.plan.screens.forEach((screen, index) => {
+              if (!screen.headline) warnings.push(`Screen ${index + 1} has no headline.`);
+              if (screen.headline) expectedTexts.push(screen.headline);
+              if (screen.subheadline) expectedTexts.push(screen.subheadline);
+            });
+          }
           for (const [language, dict] of Object.entries(data.translations)) {
             const missing = expectedTexts.filter((entry) => !hasTranslation(dict, entry));
             if (missing.length > 0) warnings.push(`Missing ${language} translation for: ${missing.slice(0, 4).map((s) => `"${s}"`).join(", ")}${missing.length > 4 ? ", …" : ""}.`);

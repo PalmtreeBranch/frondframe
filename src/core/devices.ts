@@ -67,6 +67,8 @@ export type FrameOptions = {
   imageAspect?: number | null;
   tone?: FrameTone;
   shadow?: boolean;
+  /** Draws a frosted glass halo around the device, matching its exact corner radius. */
+  glass?: boolean;
   /** Attributes and styles carried over from the slot, already escaped. */
   extraAttrs?: string;
   extraStyle?: string;
@@ -79,6 +81,7 @@ export const buildDeviceFrame = ({
   imageAspect,
   tone = "black",
   shadow = true,
+  glass = false,
   extraAttrs = "",
   extraStyle = "",
 }: FrameOptions): string => {
@@ -97,6 +100,10 @@ export const buildDeviceFrame = ({
     );
   };
   const px = (share: number) => `${Math.max(1, Math.round(width * share))}px`;
+
+  const haloStyle = glass
+    ? `<div data-ff-glass-halo="true" style="${layer(-0.032, bodyRadius + 0.032)};background:rgba(255,255,255,0.18);border:${px(0.004)} solid rgba(255,255,255,0.48);backdrop-filter:blur(${px(0.024)});-webkit-backdrop-filter:blur(${px(0.024)})${shadow ? `;box-shadow:0 ${px(0.02)} ${px(0.06)} rgba(0,0,0,0.18)` : ""}"></div>`
+    : "";
 
   const button = (side: "left" | "right", top: number, length: number) =>
     `<div style="position:absolute;${side}:${pct(-0.0055)};top:${pct(top)};width:${pct(0.012)};height:${pct(length)};background:${colors.button};border-radius:${px(0.004)}"></div>`;
@@ -126,7 +133,8 @@ export const buildDeviceFrame = ({
     (extraStyle ? `;${extraStyle}` : "");
 
   return (
-    `<div ${DEVICE_FRAME_ATTR}="${device}" data-ff-tone="${tone}" data-ff-shadow="${shadow ? "on" : "off"}"${extraAttrs ? ` ${extraAttrs}` : ""} style="${style}">` +
+    `<div ${DEVICE_FRAME_ATTR}="${device}" data-ff-tone="${tone}" data-ff-shadow="${shadow ? "on" : "off"}"${glass ? ' data-ff-glass="on"' : ""}${extraAttrs ? ` ${extraAttrs}` : ""} style="${style}">` +
+    haloStyle +
     buttons +
     `<div style="${layer(0, bodyRadius)};background:${colors.band}${shadowStyle}"></div>` +
     `<div style="${layer(geometry.band * 0.22, bodyRadius - geometry.band * 0.22)};border:${px(0.0018)} solid ${colors.edge}"></div>` +
