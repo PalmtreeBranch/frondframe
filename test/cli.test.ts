@@ -32,7 +32,7 @@ test("help and version", async () => {
   const help = await call([]);
   assert.equal(help.code, 0);
   const names = [...help.out.matchAll(/^ {2}([a-z-]+) {2,}\S/gm)].map((match) => match[1]!);
-  assert.deepEqual(names, ["mcp", "generate", "edit", "translate", "render", "sizes", "styles", "layouts", "fonts", "languages", "doctor", "install-browser"]);
+  assert.deepEqual(names, ["mcp", "mcp-config", "init", "generate", "edit", "translate", "render", "preview", "validate", "sizes", "styles", "layouts", "fonts", "languages", "doctor", "install-browser"]);
   for (const name of names) {
     const about = await call([name, "--help"]);
     assert.equal(about.code, 0);
@@ -246,4 +246,123 @@ test("translate takes screenshots of the app in that language, checked before an
   const { localizedScreenshots } = JSON.parse(await readFile(path.join(cwd, "set/frondframe.json"), "utf8"));
   assert.equal(localizedScreenshots.Swedish.length, 3);
   assert.deepEqual(await readFile(path.join(cwd, "set", localizedScreenshots.Swedish[0])), await readFile(third!));
+});
+
+test("validate checks a project without a browser", async (t) => {
+  const cwd = await exampleIn(t);
+  const ok = await call(["validate", "set", "--strict"], { cwd });
+  assert.equal(ok.code, 0, ok.notes);
+  assert.match(ok.out, /Valid: 3 screens, 1320x2868, 2 languages, 0 warnings\./);
+
+  const file = path.join(cwd, "set/frondframe.json");
+  const data = JSON.parse(await readFile(file, "utf8"));
+  delete data.translations.German["Three plants are thirsty today"];
+  await writeFile(file, JSON.stringify(data));
+  const warn = await call(["validate", "set"], { cwd });
+  assert.equal(warn.code, 0);
+  assert.match(warn.notes, /Missing German translation/);
+  const strict = await call(["validate", "set", "--strict"], { cwd });
+  assert.equal(strict.code, 1);
+
+  data.plan = null;
+  await writeFile(file, JSON.stringify(data));
+  const noPlan = await call(["check", "set"], { cwd });
+  assert.equal(noPlan.code, 1);
+  assert.match(noPlan.notes, /no plan yet/);
+
+  data.plan = EXAMPLE_PLAN;
+  data.options = { noText: true };
+  data.translations = { German: {} };
+  await writeFile(file, JSON.stringify(data));
+  const noTextOk = await call(["validate", "set", "--strict"], { cwd });
+  assert.equal(noTextOk.code, 0, noTextOk.notes);
+
+  data.plan = { ...EXAMPLE_PLAN, fonts: { ...(EXAMPLE_PLAN.fonts as Record<string, unknown>), display: "BrandLocal", displayFile: "fonts/missing.woff2" } };
+  await writeFile(file, JSON.stringify(data));
+  const missingFont = await call(["validate", "set"], { cwd });
+  assert.equal(missingFont.code, 1);
+  assert.match(missingFont.notes, /Custom font displayFile/);
+  assert.doesNotMatch(missingFont.notes, /\n\s+at /);
+});
+
+test("render avoids double-rendering design size and edit --size manages aspect-ratio edits", async (t) => {
+  const studio = await studioFor(t);
+  if (!studio) return;
+  const cwd = await exampleIn(t);
+
+  // Verify default render only renders (1320x2868, en-US) once.
+  const calls: string[] = [];
+  const origRender = studio.render.bind(studio);
+  studio.render = (async (project, opts) => {
+    calls.push(`${opts?.size?.dimensions ?? project.data.dimensions}:${opts?.language ?? project.data.language}`);
+    return origRender(project, opts);
+  }) as typeof studio.render;
+  try {
+    const res = await call(["render", "set"], { studio, cwd });
+    assert.equal(res.code, 0, res.notes);
+    assert.equal(calls.filter((entry) => entry === "1320x2868:en-US").length, 1, `unexpected calls: ${calls.join(", ")}`);
+  } finally {
+    studio.render = origRender;
+  }
+
+  // --size without --screen is rejected.
+  assert.equal((await call(["edit", "set", "--size", "1206x2622", "move"])).code, 2);
+
+  // Android project: edit and reset a 1080x2400 override separately from 1080x1920 design size.
+  const file = path.join(cwd, "set/frondframe.json");
+  const android = JSON.parse(await readFile(file, "utf8"));
+  android.device = "android";
+  android.dimensions = "1080x1920";
+  await writeFile(file, JSON.stringify(android));
+  const model = fakeModel(({ user }) => /<div[\s\S]*<\/div>/.exec(user)![0].replace("Three plants are thirsty today", "Tall variant"));
+  const edited = await call(["edit", "set", "--screen", "1", "--size", "1080x2400", "tall text"], { studio, cwd, createAi: model.createAi });
+  assert.equal(edited.code, 0, edited.notes);
+  assert.equal(JSON.parse(await readFile(file, "utf8")).edits[0].dimensions, "1080x2400");
+  const reset = await call(["edit", "set", "--screen", "1", "--size", "1080x2400", "--reset"], { studio, cwd });
+  assert.equal(reset.code, 0, reset.notes);
+  assert.deepEqual(JSON.parse(await readFile(file, "utf8")).edits, []);
+});
+
+test("mcp-config prints ready-to-paste snippets for every client", async () => {
+  const all = await call(["mcp-config"]);
+  assert.equal(all.code, 0);
+  for (const label of ["Claude Code", "Claude Desktop", "ChatGPT", "GitHub Copilot", "Cursor", "VS Code", "Antigravity"]) {
+    assert.ok(all.out.includes(label), `missing ${label}`);
+  }
+  const remote = await call(["mcp-config", "antigravity", "--http", "https://ff.example/mcp"]);
+  assert.equal(remote.code, 0);
+  assert.match(remote.out, /"serverUrl": "https:\/\/ff\.example\/mcp"/);
+  assert.match(remote.out, /Bearer \$\{FRONDFRAME_MCP_TOKEN\}/);
+  assert.equal((await call(["mcp-config", "unknown-client"])).code, 2);
+  assert.equal((await call(["mcp-config", "cursor", "--http", "ftp://bad"])).code, 2);
+});
+
+test("init creates a valid project with no API key and preview writes PNG and HTML galleries", async (t) => {
+  const studio = await studioFor(t);
+  if (!studio) return;
+  const cwd = await tempFolder(t);
+  await cp(SHOTS, path.join(cwd, "shots"), { recursive: true });
+  const initRes = await call(["init", "shots", "--style", "glass", "--brief", "Plant care"], { studio, cwd });
+  assert.equal(initRes.code, 0, initRes.notes);
+  const project = path.join(cwd, "shots/frondframe");
+  const manifest = JSON.parse(await readFile(path.join(project, "frondframe.json"), "utf8"));
+  assert.equal(manifest.plan.finish, "glass");
+  assert.equal(manifest.plan.screens.length, 3);
+  assert.equal(manifest.plan.screens[0].headline, "Today");
+
+  const valid = await call(["validate", project, "--strict"], { studio, cwd });
+  assert.equal(valid.code, 0, valid.notes);
+
+  const pngRes = await call(["preview", project, "--width", "240"], { studio, cwd });
+  assert.equal(pngRes.code, 0, pngRes.notes);
+  const pngFile = path.join(project, "preview.png");
+  assert.ok(existsSync(pngFile));
+  const { readImageInfo } = await import("../src/core/png.ts");
+  assert.equal(readImageInfo(await readFile(pngFile))?.type, "png");
+
+  const htmlRes = await call(["preview", project, "--html"], { studio, cwd });
+  assert.equal(htmlRes.code, 0, htmlRes.notes);
+  const html = await readFile(path.join(project, "preview.html"), "utf8");
+  assert.match(html, /data:image\/png;base64,/);
+  assert.match(html, /Today/);
 });

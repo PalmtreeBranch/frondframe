@@ -10,7 +10,15 @@ If you'd rather not run anything yourself, there is a hosted version at [frondfr
 
 ## Install
 
-You need Git, Node 20.19 or newer, and Chrome or Edge.
+You need Node 20.19 or newer, and Chrome or Edge.
+
+From npm (once published):
+
+```bash
+claude mcp add --scope user frondframe -- npx -y frondframe mcp
+```
+
+Or from source:
 
 ```bash
 git clone https://github.com/PalmtreeBranch/frondframe.git
@@ -24,9 +32,18 @@ Then add it to your assistant. For Claude Code, run this in the same folder:
 claude mcp add --scope user frondframe -- node "$PWD/dist/cli.js" mcp
 ```
 
-Now open a new conversation anywhere and [say what you want](#what-to-ask). Keep the folder, because the program runs from there.
+Now open a new conversation anywhere and [say what you want](#what-to-ask). If running from source, keep the folder because the program runs from there.
 
-`node dist/cli.js doctor` shows whether something is missing. If you have neither Chrome nor Edge, run `node dist/cli.js install-browser` once. To update, run `git pull` and `npm ci`.
+`frondframe doctor` (or `node dist/cli.js doctor`) shows whether something is missing. If you have neither Chrome nor Edge, run `frondframe install-browser` once. To update a source install, run `git pull` and `npm ci`.
+
+For headless Linux CI, a minimal [Dockerfile](Dockerfile) is included:
+
+```bash
+docker build -t frondframe .
+docker run --rm -v "$PWD:/work" -w /work frondframe render my-set --strict
+```
+
+To build a web editor or custom pipeline on top of the pure, browser-safe design engine (zero dependencies, no Node APIs), import from `frondframe/core`.
 
 ## Other assistants
 
@@ -109,7 +126,28 @@ The assistant looks at your screenshots, writes a plan and gets a preview back. 
 
 Give it paths. Pictures pasted into the chat never reach the server.
 
-In Claude Code, `/frondframe:store_screenshots` starts the whole thing.
+`frondframe mcp-config all` prints ready-to-paste settings for Claude Desktop, Claude Code, ChatGPT, GitHub Copilot, Cursor, VS Code, and Antigravity.
+
+To run over Streamable HTTP instead of stdio:
+
+```bash
+frondframe mcp --http --port 3847
+# For remote access, a Bearer token is required:
+frondframe mcp --http --host 0.0.0.0 --token "$FRONDFRAME_MCP_TOKEN"
+```
+
+The MCP server exposes catalog resources (`frondframe://catalog/styles`, `sizes`, `locales`, `fonts`), prompts (`store_screenshots`, `localize_screenshots`, `audit_store_set`, `refresh_style`), and full tool annotations.
+
+Additional CLI commands:
+
+```bash
+frondframe init my-shots --style editorial     # starter frondframe.json, no API key
+frondframe validate my-shots/frondframe        # fast CI check, no browser
+frondframe preview my-shots/frondframe         # side-by-side preview.png (or --html)
+frondframe render my-shots/frondframe --format jpeg --quality 88
+```
+
+Custom local brand fonts (`.woff2`, `.ttf`, `.otf`) can be placed inside the project folder and referenced via `plan.fonts.displayFile` / `plan.fonts.textFile` for 100% offline rendering.
 
 Everything about a set is in one folder, called `frondframe` and placed next to your screenshots unless you name another:
 

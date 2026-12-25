@@ -86,3 +86,15 @@ test("Google Play files stand where fastlane supply reads them", async (t) => {
   await studio.setPlan(project, { ...EXAMPLE_PLAN, screens: EXAMPLE_PLAN.screens.slice(0, 1) });
   assert.match((await exportSet(studio, project)).warnings.join("\n"), /Google Play asks for at least 2 pictures, this set has 1/);
 });
+
+test("JPEG export writes .jpg files and replaces matching .png files of the same size", async (t) => {
+  const set = await copyOfExample(t);
+  if (!set) return;
+  const out = path.join(path.dirname(set.folder), "fastlane");
+  await set.write({ out, sizes: ["1206x2622"], languages: ["en"], format: "png" });
+  await set.write({ out, sizes: ["1206x2622"], languages: ["en"], format: "jpeg", quality: 80 });
+  const files = await filesIn(path.join(out, "screenshots/en-US"));
+  assert.deepEqual(files, ["iphone-1206x2622_01.jpg", "iphone-1206x2622_02.jpg", "iphone-1206x2622_03.jpg"]);
+  const info = readImageInfo(await readFile(path.join(out, "screenshots/en-US", files[0]!)))!;
+  assert.deepEqual([info.type, info.width, info.height, info.alpha], ["jpeg", 1206, 2622, false]);
+});

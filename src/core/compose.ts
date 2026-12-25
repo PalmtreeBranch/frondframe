@@ -2,7 +2,7 @@ import { contrast, mix, withAlpha } from "./color.ts";
 import { findFont } from "./fonts.ts";
 import { encodeText } from "./html.ts";
 import { MARKER_PADDING, SUBHEADLINE_LINE_HEIGHT, layoutSet, type ScreenLayout } from "./layout.ts";
-import { surfaceColors, type BackdropShape, type DesignOptions, type SetPlan, type SurfaceColors } from "./plan.ts";
+import { findEmphasisRange, surfaceColors, type BackdropShape, type DesignOptions, type SetPlan, type SurfaceColors } from "./plan.ts";
 import { distanceToPath, flattenPath, isInside } from "./shape.ts";
 import { type DeviceType } from "./sizes.ts";
 import { displayTracking, type TypeSpec } from "./type.ts";
@@ -47,6 +47,7 @@ export const layoutPlan = (plan: SetPlan, context: SetContext): ScreenLayout[] =
       marker: plan.type.emphasis === "marker",
       largeType: context.options?.largeTypography,
       noText: context.options?.noText,
+      avoidCropping: context.options?.avoidCropping,
       size: plan.size,
     },
     context.imageAspects
@@ -120,8 +121,9 @@ export const renderBackdrop = (plan: SetPlan, index: number, canvasWidth: number
 };
 
 const emphasize = (plan: SetPlan, headline: string, emphasis: string, colors: SurfaceColors, whole: boolean): string => {
-  const start = emphasis ? headline.toLowerCase().indexOf(emphasis.toLowerCase()) : -1;
-  if (start === -1 || plan.type.emphasis === "none") return encodeText(headline);
+  const range = emphasis ? findEmphasisRange(headline, emphasis) : null;
+  if (!range || plan.type.emphasis === "none") return encodeText(headline);
+  const [start, end] = range;
   const split = "-webkit-box-decoration-break:clone;box-decoration-break:clone";
   const styles: Record<string, string> = {
     color: `color:${colors.accent}`,
@@ -136,8 +138,8 @@ const emphasize = (plan: SetPlan, headline: string, emphasis: string, colors: Su
   const keep = plan.type.emphasis === "marker" && whole ? ' data-ff-keep="true"' : "";
   return (
     encodeText(headline.slice(0, start)) +
-    `<span${keep} style="${style}">${encodeText(headline.slice(start, start + emphasis.length))}</span>` +
-    encodeText(headline.slice(start + emphasis.length))
+    `<span${keep} style="${style}">${encodeText(headline.slice(start, end))}</span>` +
+    encodeText(headline.slice(end))
   );
 };
 
@@ -158,11 +160,15 @@ export const composeScreen = (plan: SetPlan, index: number, layout: ScreenLayout
       ? `border:${Math.round(W * 0.007)}px solid ${colors.ink};box-shadow:${Math.round(W * 0.014)}px ${Math.round(W * 0.014)}px 0 ${colors.ink}`
       : finish === "glow"
         ? `border:${Math.max(2, Math.round(W * 0.002))}px solid ${withAlpha(colors.accent, 0.8)}`
-        : "";
+        : finish === "glass"
+          ? `border:${Math.max(2, Math.round(W * 0.003))}px solid ${withAlpha("#ffffff", 0.5)};background:${withAlpha("#ffffff", 0.2)};backdrop-filter:blur(${Math.round(W * 0.018)}px);-webkit-backdrop-filter:blur(${Math.round(W * 0.018)}px)`
+          : "";
   const backgroundFill =
     options.cleanBackground || finish === "outline" || finish === "flat"
       ? colors.background
-      : `linear-gradient(180deg, ${colors.background} 0%, ${mix(colors.background, colors.accent, 0.16)} 100%)`;
+      : finish === "glass"
+        ? `radial-gradient(circle at 20% 18%, ${withAlpha(colors.accent, 0.34)} 0%, transparent 55%), radial-gradient(circle at 82% 76%, ${withAlpha(mix(colors.accent, colors.ink, 0.25), 0.28)} 0%, transparent 58%), linear-gradient(160deg, ${colors.background} 0%, ${mix(colors.background, colors.accent, 0.22)} 100%)`
+        : `linear-gradient(180deg, ${colors.background} 0%, ${mix(colors.background, colors.accent, 0.16)} 100%)`;
 
   const parts: string[] = [];
   if (plan.backdrop.length > 0) parts.push("<ff-backdrop></ff-backdrop>");
@@ -180,7 +186,7 @@ export const composeScreen = (plan: SetPlan, index: number, layout: ScreenLayout
     );
   }
 
-  parts.push(`<ff-device tone="${screen.frame}"${deviceStyle ? ` style="${deviceStyle}"` : ""}></ff-device>`);
+  parts.push(`<ff-device tone="${screen.frame}"${finish === "glass" ? ' glass="on"' : ""}${deviceStyle ? ` style="${deviceStyle}"` : ""}></ff-device>`);
   if (layout.crop) parts.push(`<ff-crop${cropStyle ? ` style="${cropStyle}"` : ""}></ff-crop>`);
 
   return (

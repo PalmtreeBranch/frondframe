@@ -67,6 +67,10 @@ test("Tailwind is loaded for older screens only, and data cannot break out", () 
   const old = buildScreenDocument({ html: `<div class="p-4">x</div>`, width: 10, height: 20, tailwindUrl: "https://a.test/tw.js", frameId: "</script><b>" });
   assert.match(old, /<script src="https:\/\/a\.test\/tw\.js">/);
   assert.doesNotMatch(old, /<\/script><b>/);
+  const strict = buildScreenDocument({ html: `<div>x</div>`, width: 10, height: 20, tailwindUrl: null, nonce: "abc", parentOrigin: "https://app.example" });
+  assert.match(strict, /img-src data: blob:;/);
+  assert.match(strict, /"parentOrigin":"https:\/\/app\.example"/);
+  assert.match(buildScreenDocument({ html: `<div>x</div>`, width: 10, height: 20, tailwindUrl: null, nonce: "abc", allowExternalImages: true }), /img-src \* data: blob:;/);
 });
 
 test("the page loads exactly the fonts a screen uses", () => {
@@ -74,6 +78,8 @@ test("the page loads exactly the fonts a screen uses", () => {
   assert.deepEqual(fontsInHtml(html), ["Bricolage Grotesque"]);
   assert.match(googleFontsUrl(["Bricolage Grotesque"])!, /family=Bricolage\+Grotesque/);
   assert.match(buildScreenDocument({ html, width: 1, height: 1, tailwindUrl: null, locale: "Arabic" }), /lang="ar/);
+  const noBricolage = buildScreenDocument({ html, width: 1, height: 1, tailwindUrl: null, excludeFonts: ["Bricolage Grotesque", "Inter"] });
+  assert.doesNotMatch(noBricolage, /fonts\.googleapis\.com/);
   for (const font of FONT_LIBRARY) assert.ok(FONT_METRICS[font.family], `${font.family} has no measurements`);
 });
 
@@ -106,4 +112,41 @@ test("prompts are complete", () => {
   assert.match(editPrompt({ request: "Bigger", html: "<div></div>", element: "<p></p>", canvasWidth: 1, canvasHeight: 2 }).system, /One element is selected/);
   assert.match(translatePrompt([{ id: 1, kind: "headline", text: "Hi", budget: 14 }], "Swedish").user, /Svenska, sv/);
   assert.deepEqual([...readTranslations({ 1: " Hej ", 2: { text: "Då" }, 3: "", x: "nej", 4: 5 })], [[1, "Hej"], [2, "Då"]]);
+});
+
+test("JPEG EXIF orientation swaps dimensions for rotated portrait images", () => {
+  // Minimal JPEG with APP1 EXIF Orientation = 6 (rotate 90 CW) + SOF0 2000x1000 -> reported as 1000x2000.
+  const exifPayload = Buffer.concat([
+    Buffer.from("Exif\0\0", "ascii"),
+    Buffer.from("II", "ascii"),
+    Buffer.from([0x2a, 0x00, 0x08, 0x00, 0x00, 0x00]), // TIFF header, IFD0 at offset 8
+    Buffer.from([0x01, 0x00]), // 1 entry
+    Buffer.from([0x12, 0x01, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00]), // Orientation = 6
+    Buffer.from([0x00, 0x00, 0x00, 0x00]), // next IFD = 0
+  ]);
+  const app1Len = Buffer.alloc(2);
+  app1Len.writeUInt16BE(exifPayload.length + 2);
+  const sof0 = Buffer.from([0xff, 0xc0, 0x00, 0x11, 0x08, 0x03, 0xe8, 0x07, 0xd0, 0x03, 0x01, 0x11, 0x00, 0x02, 0x11, 0x00, 0x03, 0x11, 0x00]); // H=1000, W=2000
+  const jpeg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe1]), app1Len, exifPayload, sof0, Buffer.from([0xff, 0xd9])]);
+  assert.deepEqual(readImageInfo(jpeg), { type: "jpeg", width: 1000, height: 2000, alpha: false });
+});
+
+test("adaptive 5-filter PNG encoding round-trips diagonal gradients exactly", async () => {
+  const width = 48, height = 32;
+  const rgba = new Uint8Array(width * height * 4);
+  for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) {
+      const i = (y * width + x) * 4;
+      rgba[i] = (x * 5 + y * 3) & 255;
+      rgba[i + 1] = (x * 2 + y * 7) & 255;
+      rgba[i + 2] = (x * 3 + y * 4) & 255;
+      rgba[i + 3] = 255;
+    }
+  }
+  const png = await encodeRgbPng(rgba, width, height);
+  const decoded = decode(png);
+  assert.deepEqual([decoded.width, decoded.height], [width, height]);
+  for (let i = 0; i < width * height; i += 1) {
+    assert.deepEqual([...decoded.rgb.subarray(i * 3, i * 3 + 3)], [...rgba.subarray(i * 4, i * 4 + 3)]);
+  }
 });

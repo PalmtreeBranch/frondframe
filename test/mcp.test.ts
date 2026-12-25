@@ -53,23 +53,51 @@ test("the server introduces itself and its tools", async (t) => {
   for (const { name, title, description, inputSchema, annotations } of tools) {
     assert.ok(title && description, name);
     assert.equal(annotations?.readOnlyHint, /^(list|read)_/.test(name), name);
+    assert.equal(typeof annotations?.title, "string", `${name} annotation title`);
+    assert.equal(typeof annotations?.destructiveHint, "boolean", `${name} destructiveHint`);
+    assert.equal(typeof annotations?.idempotentHint, "boolean", `${name} idempotentHint`);
+    assert.equal(typeof annotations?.openWorldHint, "boolean", `${name} openWorldHint`);
     // Some assistants refuse a schema that starts with a choice.
     assert.equal(inputSchema.type, "object", name);
     assert.ok(!("anyOf" in inputSchema || "oneOf" in inputSchema || "allOf" in inputSchema), name);
   }
   const withKey = await connect(t, { env: { AI_GATEWAY_API_KEY: "x" } });
   assert.ok((await withKey.client.listTools()).tools.some((tool) => tool.name === "generate_set"));
+
+  const { resources } = await client.listResources();
+  assert.deepEqual(
+    resources.map((resource) => resource.uri).sort(),
+    ["frondframe://catalog/fonts", "frondframe://catalog/locales", "frondframe://catalog/sizes", "frondframe://catalog/styles"]
+  );
+  const styles = await client.readResource({ uri: "frondframe://catalog/styles" });
+  assert.equal(styles.contents[0]?.mimeType, "application/json");
+  assert.ok(JSON.parse(String((styles.contents[0] as { text?: string }).text)).styles.length >= 9);
+
   const { prompts } = await client.listPrompts();
-  const prompt = await client.getPrompt({ name: prompts[0]!.name, arguments: { screenshots: SHOTS, app: "A plant app" } });
+  assert.deepEqual(
+    prompts.map((entry) => entry.name).sort(),
+    ["audit_store_set", "localize_screenshots", "refresh_style", "store_screenshots"]
+  );
+  const prompt = await client.getPrompt({ name: "store_screenshots", arguments: { screenshots: SHOTS, app: "A plant app" } });
   const { content } = prompt.messages[0]!;
   assert.ok(content.type === "text" && content.text.includes(SHOTS) && content.text.includes("A plant app") && content.text.includes("design_brief"));
+  const localize = await client.getPrompt({ name: "localize_screenshots", arguments: { project: "set", languages: "German, Japanese" } });
+  assert.ok(localize.messages[0]!.content.type === "text" && localize.messages[0]!.content.text.includes("apply_translation"));
 });
 
 test("questions about sizes, styles and languages need no browser", async (t) => {
-  const { call } = await connect(t, {});
+  const { client, call } = await connect(t, { base: path.dirname(EXAMPLE) });
+  const sizes = (await client.callTool({ name: "list_options", arguments: { topic: "sizes" } })) as CallToolResult;
+  assert.equal((sizes.structuredContent as { topic?: string } | undefined)?.topic, "sizes");
   assert.match((await call("list_options", { topic: "sizes" })).text, /1206x2622 .*Apple asks/);
   assert.match((await call("list_options", { topic: "styles" })).text, /Editorial/);
   assert.match((await call("list_options", { topic: "languages" })).text, /German +de/);
+
+  const { resourceTemplates } = await client.listResourceTemplates();
+  assert.ok(resourceTemplates.some((entry) => entry.uriTemplate === "frondframe://project/{folder}/plan"));
+  const planResource = await client.readResource({ uri: `frondframe://project/${encodeURIComponent(path.basename(EXAMPLE))}/plan` });
+  assert.equal(planResource.contents[0]?.mimeType, "application/json");
+  assert.equal(JSON.parse(String((planResource.contents[0] as { text?: string }).text)).dimensions, "1320x2868");
 });
 
 test("a set from the first question to the files for the stores", async (t) => {
@@ -203,6 +231,11 @@ test("generate_set works on the person's own key", async (t) => {
   assert.equal(answer.pictures.length, 1);
   assert.equal(model.prompts[0]!.images, 3);
   assert.match(model.prompts[0]!.user, /English \(US\)/);
+
+  const noBrowserModel = fakeModel(() => EXAMPLE_PLAN);
+  const broken = await connect(t, { base: await tempFolder(t), env: { AI_GATEWAY_API_KEY: "vck_topsecret", FRONDFRAME_BROWSER: "/no/such/browser" }, createAi: noBrowserModel.createAi });
+  assert.equal((await broken.problem("generate_set", { screenshots: [SHOTS], brief: "A plant app.", folder: "set" })).error, "browser_not_started");
+  assert.equal(noBrowserModel.prompts.length, 0);
 });
 
 /** The program itself, as an assistant starts it. */
@@ -269,4 +302,74 @@ test("the server ends when it is told to, also with a browser open", { skip: pro
   assert.equal((await ask("tools/call", { name: "read_set", arguments: { project: "set" } })).isError, undefined);
   child.kill("SIGTERM");
   assert.equal(await ended, 143);
+});
+
+test("Streamable HTTP MCP serves /health, enforces Bearer token and Origin guards, and answers JSON-RPC", async (t) => {
+  const { startMcpHttpServer } = await import("../src/mcp-http.ts");
+  await assert.rejects(startMcpHttpServer({ host: "0.0.0.0", port: 0 }), (err: Error & { code?: string }) => err.code === "token_required");
+
+  // Authenticated mode
+  const authed = await startMcpHttpServer({ host: "127.0.0.1", port: 0, token: "s3cr3t-token", env: {} });
+  t.after(() => authed.close());
+
+  const health = await fetch(authed.healthUrl);
+  assert.equal(health.status, 200);
+  const healthBody = (await health.json()) as { ok: boolean; auth: boolean; transport: string };
+  assert.deepEqual([healthBody.ok, healthBody.auth, healthBody.transport], [true, true, "streamable-http"]);
+
+  const unauth = await fetch(authed.url, { method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) });
+  assert.equal(unauth.status, 401);
+
+  const wrong = await fetch(authed.url, { method: "POST", headers: { authorization: "Bearer nope", "content-type": "application/json", accept: "application/json, text/event-stream" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) });
+  assert.equal(wrong.status, 401);
+
+  const okList = await fetch(authed.url, {
+    method: "POST",
+    headers: { authorization: "Bearer s3cr3t-token", "content-type": "application/json", accept: "application/json, text/event-stream" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+  });
+  assert.equal(okList.status, 200);
+  assert.equal(okList.headers.get("access-control-allow-origin"), "*");
+  assert.match(okList.headers.get("access-control-expose-headers") ?? "", /WWW-Authenticate/);
+  const listText = await okList.text();
+  assert.match(listText, /"design_brief"/);
+  assert.match(listText, /"export_set"/);
+
+  const preflightAuthed = await fetch(authed.url, { method: "OPTIONS", headers: { origin: "https://claude.ai" } });
+  assert.equal(preflightAuthed.status, 204);
+  assert.equal(preflightAuthed.headers.get("access-control-allow-origin"), "*");
+  assert.match(preflightAuthed.headers.get("access-control-allow-headers") ?? "", /Authorization/);
+
+  // Unauthenticated loopback mode rejects cross-origin browser requests and reflects allowed loopback origins
+  const local = await startMcpHttpServer({ host: "127.0.0.1", port: 0, env: {} });
+  t.after(() => local.close());
+  const evilPreflight = await fetch(local.url, { method: "OPTIONS", headers: { origin: "https://evil.example" } });
+  assert.equal(evilPreflight.status, 403);
+  const localPreflight = await fetch(local.url, { method: "OPTIONS", headers: { origin: "http://127.0.0.1:5173" } });
+  assert.equal(localPreflight.status, 204);
+  assert.equal(localPreflight.headers.get("access-control-allow-origin"), "http://127.0.0.1:5173");
+
+  const evilOrigin = await fetch(local.url, {
+    method: "POST",
+    headers: { origin: "https://evil.example", "content-type": "application/json", accept: "application/json, text/event-stream" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+  });
+  assert.equal(evilOrigin.status, 403);
+
+  const okLocal = await fetch(local.url, {
+    method: "POST",
+    headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "resources/read", params: { uri: "frondframe://catalog/sizes" } }),
+  });
+  assert.equal(okLocal.status, 200);
+  assert.match(await okLocal.text(), /1320x2868/);
+
+  // Bad percent-encoding on project-plan resource returns JSON-RPC error instead of unhandled crash
+  const badUri = await fetch(local.url, {
+    method: "POST",
+    headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "resources/read", params: { uri: "frondframe://project/%E0%A4%A/plan" } }),
+  });
+  assert.equal(badUri.status, 200);
+  assert.match(await badUri.text(), /not a valid URL-encoded project path/);
 });

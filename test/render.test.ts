@@ -9,9 +9,9 @@ import type { Browser, LaunchOptions } from "playwright-core";
 import { encodeRgbPng, readImageInfo } from "../src/core/png.ts";
 import { snapRegion } from "../src/core/snap.ts";
 import { decodePng } from "../src/png-reader.ts";
-import { isFontAddress, openBrowser, proxyFromEnv, Renderer } from "../src/render.ts";
+import { isFontAddress, openBrowser, proxyFromEnv, Renderer, DiskFontCache, MemoryFontCache } from "../src/render.ts";
 import { paint, words, type Rgb } from "./helpers.ts";
-import { closeStudio, failsWith, SHOTS, studioFor } from "./support.ts";
+import { closeStudio, failsWith, SHOTS, studioFor, tempFolder } from "./support.ts";
 
 after(closeStudio);
 
@@ -260,4 +260,40 @@ test("a PNG with transparency can be read, whatever its filters", () => {
   const png = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), chunk("IHDR", header), chunk("IDAT", deflateSync(Buffer.from(rows.flat()))), chunk("IEND", Buffer.alloc(0))]);
   assert.equal(readImageInfo(png)?.alpha, true);
   assert.deepEqual(decodePng(png), { width, height, rgba: pixels });
+});
+
+test("font caches persist to disk and bound memory entries", async (t) => {
+  const mem = new MemoryFontCache(2);
+  await mem.set("a", { body: Buffer.from("A"), type: "text/css" });
+  await mem.set("b", { body: Buffer.from("B"), type: "text/css" });
+  assert.equal((await mem.get("a"))?.body.toString(), "A");
+  await mem.set("c", { body: Buffer.from("C"), type: "text/css" });
+  assert.equal(await mem.get("b"), null);
+  assert.equal((await mem.get("a"))?.body.toString(), "A");
+  assert.equal((await mem.get("c"))?.body.toString(), "C");
+
+  const dir = await tempFolder(t);
+  const disk = new DiskFontCache(dir);
+  await disk.set("https://fonts.googleapis.com/css2?family=Inter", { body: Buffer.from("@font-face{}"), type: "text/css; charset=utf-8" });
+  const fresh = new DiskFontCache(dir);
+  const loaded = await fresh.get("https://fonts.googleapis.com/css2?family=Inter");
+  assert.equal(loaded?.body.toString(), "@font-face{}");
+  assert.equal(loaded?.type, "text/css; charset=utf-8");
+});
+
+test("sheet supports PNG output and render accepts inline custom fonts", async (t) => {
+  const studio = await studioFor(t);
+  if (!studio) return;
+  const shot = await picture(400, 800, [20, 40, 80], []);
+  const sheetPng = await studio.renderer.sheet([shot.bytes, shot.bytes], { width: 160, gap: 10, format: "png" });
+  assert.deepEqual(readImageInfo(sheetPng), { type: "png", width: 330, height: 320, alpha: true });
+
+  // Custom local font CSS is injected and allowed by CSP font-src data:
+  const rendered = await studio.renderer.render({
+    html: `<div style="width:300px;height:200px;background:#fff;font-family:'BrandLocal',sans-serif">Hello</div>`,
+    width: 300,
+    height: 200,
+    customFonts: [{ family: "BrandLocal", bytes: new Uint8Array([0x77, 0x4f, 0x46, 0x32]), format: "woff2" }],
+  });
+  assert.deepEqual(readImageInfo(rendered.png), { type: "png", width: 300, height: 200, alpha: false });
 });

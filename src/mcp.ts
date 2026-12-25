@@ -1,22 +1,23 @@
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { McpServer, ResourceTemplate } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import path from "node:path";
 import { z } from "zod";
 import { languageDirection, planWithModel, variationNames } from "./assist.ts";
 import { DESIGN_CHOICES, describeTopic, TOPICS } from "./catalog.ts";
+import { FONT_LIBRARY } from "./core/fonts.ts";
 import { extractJson } from "./core/json.ts";
-import { findLocale } from "./core/locales.ts";
+import { findLocale, LOCALES } from "./core/locales.ts";
 import type { DesignOptions } from "./core/plan.ts";
 import { editPrompt, planPrompt, translatePrompt } from "./core/prompts.ts";
-import { findStoreSize } from "./core/sizes.ts";
-import { STYLE_NAMES, VARIATIONS } from "./core/styles.ts";
+import { findStoreSize, STORE_LIMITS, STORE_SIZES } from "./core/sizes.ts";
+import { DESIGN_STYLES, STYLE_NAMES, VARIATIONS } from "./core/styles.ts";
 import { FrondFrameError, toFrondFrameError } from "./errors.ts";
 import { exportSet } from "./export.ts";
 import { listPictures, MAX_PICTURES } from "./files.ts";
 import { previews } from "./preview.ts";
-import { chooseFolder, languageName, readLanguage, readSize, readStyle, type Project } from "./project.ts";
+import { chooseFolder, DEFAULT_LANGUAGE, languageName, readLanguage, readSize, readStyle, type Project } from "./project.ts";
 import { Ai, configuredProviders } from "./providers.ts";
-import { sameShape } from "./set.ts";
+import { hasTranslation, sameShape } from "./set.ts";
 import { Studio, type Drawing } from "./studio.ts";
 import { VERSION } from "./version.ts";
 
@@ -59,7 +60,10 @@ const lines = (...parts: Array<string | false | null | undefined>): string => pa
 const bullets = (items: string[]): string => items.map((item) => `- ${item}`).join("\n");
 const notes = (items: string[]): string | null => (items.length > 0 ? `Look at these points:\n${bullets(items)}` : null);
 const image = (jpeg: Uint8Array): CallToolResult["content"][number] => ({ type: "image", data: Buffer.from(jpeg).toString("base64"), mimeType: "image/jpeg" });
-const say = (text: string, pictures: Uint8Array[] = []): CallToolResult => ({ content: [{ type: "text", text }, ...pictures.map(image)] });
+const say = (text: string, pictures: Uint8Array[] = [], structuredContent?: Record<string, unknown>): CallToolResult => ({
+  content: [{ type: "text", text }, ...pictures.map(image)],
+  ...(structuredContent ? { structuredContent } : {}),
+});
 
 /** Some assistants send objects as text. */
 const looseObject = (value: unknown): unknown => (typeof value === "string" ? (extractJson(value) ?? value) : value);
@@ -130,11 +134,19 @@ export const createServer = ({ studio: given, env = process.env, base = env.CLAU
     return `${size.width} x ${size.height} px, ${size.label}`;
   };
 
-  const drawn = async (drawing: Drawing, title: string, warnings: string[], next: string): Promise<CallToolResult> =>
-    say(
-      lines(title, drawing.screens.map(({ screen, file }) => `${screen}. ${file}`).join("\n"), notes([...new Set([...warnings, ...drawing.warnings])]), next),
-      await previews(studio.renderer, drawing.screens.map(({ png }) => png))
+  const drawn = async (drawing: Drawing, title: string, warnings: string[], next: string): Promise<CallToolResult> => {
+    const allWarnings = [...new Set([...warnings, ...drawing.warnings])];
+    return say(
+      lines(title, drawing.screens.map(({ screen, file }) => `${screen}. ${file}`).join("\n"), notes(allWarnings), next),
+      await previews(studio.renderer, drawing.screens.map(({ png }) => png)),
+      {
+        dimensions: drawing.size.dimensions,
+        language: drawing.language,
+        screens: drawing.screens.map(({ screen, file }) => ({ screen, file })),
+        warnings: allWarnings,
+      }
     );
+  };
 
   const staleNote = (stale: number[]): string[] =>
     stale.length === 0
@@ -151,9 +163,12 @@ export const createServer = ({ studio: given, env = process.env, base = env.CLAU
       title: "List sizes, styles, layouts, fonts and languages",
       description: "What there is to choose from. The planning instructions of design_brief already hold the fonts and layouts, so this is mostly for questions about store sizes, styles and languages.",
       inputSchema: { topic: z.enum(TOPICS).describe("sizes: every size the stores accept. choices: switches such as no shadows.") },
-      annotations: { readOnlyHint: true, openWorldHint: false },
+      annotations: { title: "List options", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     },
-    answer(async ({ topic }) => say(describeTopic(topic)))
+    answer(async ({ topic }) => {
+      const text = describeTopic(topic);
+      return say(text, [], { topic, text });
+    })
   );
 
   server.registerTool(
@@ -168,7 +183,7 @@ export const createServer = ({ studio: given, env = process.env, base = env.CLAU
         ...newSet,
         versions: z.number().int().min(1).max(VARIATIONS.length).optional().describe(`How many clearly different versions to design. Each gets a project folder and a plan of its own. 1 when left out, ${VARIATIONS.length} at most.`),
       },
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+      annotations: { title: "Start screenshot set", readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     },
     answer(async ({ screenshots, brief, device, dimensions, style, options, language, folder, versions = 1 }) => {
       const input = { screenshots, brief, device, dimensions, options: designOptions(style, options), language, base };
@@ -206,7 +221,15 @@ export const createServer = ({ studio: given, env = process.env, base = env.CLAU
           `<instructions>\n${prompt.system}\n\n${prompt.user.split("\n\n").slice(0, -1).join("\n\n")}\n\nExactly ${count} ${count === 1 ? "entry" : "entries"} in "screens".\n</instructions>`,
           !language && 'If you write the words in another language than English (US), name it as "language" when you call create_set, so that they are filed under the right one.'
         ),
-        await studio.modelImages(first)
+        await studio.modelImages(first),
+        {
+          projects: created.map(({ project: { folder: at } }) => at),
+          device: first.data.device,
+          dimensions: first.data.dimensions,
+          language: first.data.language,
+          screenCount: count,
+          warnings: created[0]!.warnings,
+        }
       );
     })
   );
@@ -224,7 +247,7 @@ export const createServer = ({ studio: given, env = process.env, base = env.CLAU
         language: z.string().optional().describe('The language of the words in the plan, such as "German". Needed when it is not the one the set was started with.'),
         replace: z.boolean().optional().describe("Set it to true to start over although screens were changed by hand. Those changes are lost."),
       },
-      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
+      annotations: { title: "Create screenshot set", readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
     },
     answer(async ({ project: at, plan, language, replace }) =>
       studio.within(
@@ -251,7 +274,7 @@ export const createServer = ({ studio: given, env = process.env, base = env.CLAU
       title: "Open an existing set",
       description: "Returns the plan, the brief, the choices and the state of a set together with a preview. Use it to go on with a set from an earlier conversation, or before update_plan when you no longer have the plan.",
       inputSchema: { project },
-      annotations: { readOnlyHint: true, openWorldHint: false },
+      annotations: { title: "Read screenshot set", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     },
     answer(async ({ project: at }) =>
       studio.within(
@@ -270,9 +293,9 @@ export const createServer = ({ studio: given, env = process.env, base = env.CLAU
             translations: Object.keys(data.translations),
             plan: data.plan,
           };
-          if (!data.plan) return say(lines(JSON.stringify(state), "There is no plan yet. Call design_brief again for the planning instructions, or write a plan and pass it to create_set."), await studio.modelImages(set));
+          if (!data.plan) return say(lines(JSON.stringify(state), "There is no plan yet. Call design_brief again for the planning instructions, or write a plan and pass it to create_set."), await studio.modelImages(set), state);
           const { screens } = await studio.render(set);
-          return say(JSON.stringify(state), await previews(studio.renderer, screens.map(({ png }) => png)));
+          return say(JSON.stringify(state), await previews(studio.renderer, screens.map(({ png }) => png)), state);
         },
         base
       )
@@ -298,7 +321,7 @@ export const createServer = ({ studio: given, env = process.env, base = env.CLAU
         options: choices.describe("Switches to turn on (true) or off (false)."),
         order: z.array(screenNumber).min(1).max(MAX_PICTURES).optional().describe("Current screen numbers in their new order, after the changes above. [2,1,3] swaps the first two, [1,3] takes the second one out."),
       },
-      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
+      annotations: { title: "Update set plan", readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
     },
     answer(async ({ project: at, changes, options, order }) =>
       studio.within(
@@ -308,7 +331,7 @@ export const createServer = ({ studio: given, env = process.env, base = env.CLAU
           const { notes: warnings, stale } = await studio.changePlan(set, { changes, options, order });
           const translated = Object.keys(set.data.translations);
           const texts = translated.length > 0 ? await studio.texts(set) : [];
-          const open = translated.filter((language) => texts.some(({ text }) => !set.data.translations[language]![text]));
+          const open = translated.filter((language) => texts.some(({ text }) => !hasTranslation(set.data.translations[language]!, text)));
           return drawn(
             await studio.draw(set),
             "Drawn again.",
@@ -327,7 +350,7 @@ export const createServer = ({ studio: given, env = process.env, base = env.CLAU
       title: "Read one screen as HTML",
       description: "Returns the HTML of one screen, with slots in place of the device and the screenshot, the rules for changing it, and a preview. Needed before update_screen.",
       inputSchema: { project, screen: screenNumber.describe("1 is the first screen."), dimensions },
-      annotations: { readOnlyHint: true, openWorldHint: false },
+      annotations: { title: "Read screen HTML", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     },
     answer(async ({ project: at, screen, dimensions: wanted }) =>
       studio.within(
@@ -342,7 +365,8 @@ export const createServer = ({ studio: given, env = process.env, base = env.CLAU
               html,
               `Rules for update_screen:\n${rules.join("\n")}`
             ),
-            await previews(studio.renderer, screens.map(({ png }) => png))
+            await previews(studio.renderer, screens.map(({ png }) => png)),
+            { screen, dimensions: size.dimensions, width: size.width, height: size.height, byHand }
           );
         },
         base
@@ -364,7 +388,7 @@ export const createServer = ({ studio: given, env = process.env, base = env.CLAU
         reset: z.boolean().optional().describe("Drop the changes by hand and follow the plan again."),
         dimensions,
       },
-      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
+      annotations: { title: "Update screen HTML", readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
     },
     answer(async ({ project: at, screen, html, reset, dimensions: wanted }) =>
       studio.within(
@@ -376,7 +400,11 @@ export const createServer = ({ studio: given, env = process.env, base = env.CLAU
           const title = reset ? `Screen ${screen} follows the plan again.` : `Screen ${screen} is changed.`;
           if (sameShape(size, findStoreSize(set.data.dimensions)!)) return drawn(await studio.draw(set, { only: [screen] }), title, [], "Check the preview.");
           const { screens, warnings } = await studio.render(set, { size, only: [screen] });
-          return say(lines(`${title} This version is for ${size.dimensions}; export_set writes it.`, notes(warnings)), await previews(studio.renderer, screens.map(({ png }) => png)));
+          return say(
+            lines(`${title} This version is for ${size.dimensions}; export_set writes it.`, notes(warnings)),
+            await previews(studio.renderer, screens.map(({ png }) => png)),
+            { screen, dimensions: size.dimensions, reset: Boolean(reset), warnings }
+          );
         },
         base
       )
@@ -392,7 +420,7 @@ export const createServer = ({ studio: given, env = process.env, base = env.CLAU
         project,
         languages: z.array(z.string()).max(60).optional().describe('The languages you are going to write, such as ["German","ja"]. They are checked, and you get their exact names.'),
       },
-      annotations: { readOnlyHint: true, openWorldHint: false },
+      annotations: { title: "Read translatable texts", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     },
     answer(async ({ project: at, languages = [] }) =>
       studio.within(
@@ -402,15 +430,18 @@ export const createServer = ({ studio: given, env = process.env, base = env.CLAU
           const texts = await studio.texts(set);
           if (texts.length === 0) throw new FrondFrameError("no_texts", "This set has no words to translate.", "Export it as it is.");
           const rules = translatePrompt([], "").system.split("\n").filter((line) => line.startsWith("- "));
+          const entries = texts.map(({ id, kind, text, limit, screens }) => ({ id, kind, text, limit, screens }));
           return say(
             lines(
-              `The words of the set, in ${languageName(set.data.language)}. "limit" is in characters.\n${JSON.stringify(texts.map(({ id, kind, text, limit, screens }) => ({ id, kind, text, limit, screens })))}`,
+              `The words of the set, in ${languageName(set.data.language)}. "limit" is in characters.\n${JSON.stringify(entries)}`,
               names.length > 0 &&
                 `Languages:\n${bullets(names.map((name) => { const locale = findLocale(name); return locale ? `${name} (${locale.native}, ${locale.tag})${locale.rtl ? ", written from right to left; the layout follows by itself" : ""}` : name; }))}`,
               `Rules:\n${rules.join("\n")}`,
               set.data.brief && `The app, in its maker's words:\n<brief>\n${set.data.brief.slice(0, 600)}\n</brief>`,
               "Call apply_translation once per language with your texts by id. If the person has screenshots of the app in that language, pass them along."
-            )
+            ),
+            [],
+            { language: set.data.language, targetLanguages: names, texts: entries }
           );
         },
         base
@@ -433,7 +464,7 @@ export const createServer = ({ studio: given, env = process.env, base = env.CLAU
           .describe('Screenshots of the app in this language, by screen number: {"1":"/path/de/today.png"}. Screens without one keep the original screenshot.'),
         preview: z.boolean().optional().describe("Set it to false to skip the picture when you add many languages at once."),
       },
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      annotations: { title: "Apply translation", readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     },
     answer(async ({ project: at, language, texts, screenshots, preview = true }) =>
       studio.within(
@@ -443,7 +474,9 @@ export const createServer = ({ studio: given, env = process.env, base = env.CLAU
           const warnings = await studio.translate(set, name, texts, screenshots, base);
           const drawing = await studio.draw(set, { language: name });
           const result = await drawn(drawing, `${name} is drawn.`, warnings, "Check that every line reads well and nothing is cramped. export_set includes all languages.");
-          return preview ? result : { content: result.content.slice(0, 1) };
+          return preview
+            ? result
+            : { content: result.content.slice(0, 1), ...(result.structuredContent ? { structuredContent: result.structuredContent } : {}) };
         },
         base
       )
@@ -463,26 +496,50 @@ export const createServer = ({ studio: given, env = process.env, base = env.CLAU
         languages: z.array(z.string()).max(60).optional().describe("Leave it out for all languages of the set."),
         folder: z.string().optional().describe("Where to write. Left out, it is the folder export in the project. Can be the fastlane folder of an app; other files in it stay."),
       },
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      annotations: { title: "Export store files", readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     },
     answer(async ({ project: at, sizes, languages, folder }, extra) =>
       studio.within(
         at,
         async (set) => {
-          const result = await exportSet(studio, set, { sizes, languages, out: folder, base, onStep: progress(extra) });
           const design = findStoreSize(set.data.dimensions)!;
-          // Another shape is laid out anew, so it deserves a look.
-          const reshaped = [...new Map(result.groups.filter((group) => !sameShape(group.size, design)).map((group) => [group.size.id, group.size])).values()].slice(0, 2);
-          const pictures = await Promise.all(reshaped.map(async (size) => previews(studio.renderer, (await studio.render(set, { size })).screens.map(({ png }) => png))));
+          // Another shape is laid out anew, so capture its PNGs during export for previewing.
+          const captured = new Map<string, { label: string; pngs: Uint8Array[] }>();
+          const result = await exportSet(studio, set, {
+            sizes,
+            languages,
+            out: folder,
+            base,
+            onStep: progress(extra),
+            onRendered: ({ size, language, screens }) => {
+              if (!sameShape(size, design) && language === set.data.language && !captured.has(size.id) && captured.size < 2) {
+                captured.set(size.id, { label: size.dimensions, pngs: screens.map(({ png }) => png) });
+              }
+            },
+          });
+          const reshaped = [...captured.values()];
+          const pictures = await Promise.all(reshaped.map(({ pngs }) => previews(studio.renderer, pngs)));
           const total = result.groups.reduce((sum, group) => sum + group.files.length, 0);
           return say(
             lines(
               `${total} files in ${result.folder}:\n${bullets(result.groups.map((group) => `${group.size.label}, ${group.size.dimensions}, ${languageName(group.language)}: ${group.files.length} files in ${path.relative(result.folder, group.folder)}`))}`,
               notes(result.warnings),
-              reshaped.length > 0 && `The preview shows ${reshaped.map((size) => size.dimensions).join(" and ")}, which has another shape than the design.`,
+              reshaped.length > 0 && `The preview shows ${reshaped.map(({ label }) => label).join(" and ")}, which has another shape than the design.`,
               total > 0 && "The files are PNG without transparency, as the stores ask. They can be uploaded by hand, or with fastlane deliver and supply from this folder."
             ),
-            pictures.flat()
+            pictures.flat(),
+            {
+              folder: result.folder,
+              totalFiles: total,
+              groups: result.groups.map((group) => ({
+                store: group.store,
+                language: group.language,
+                dimensions: group.size.dimensions,
+                folder: path.relative(result.folder, group.folder),
+                files: group.files.map((file) => path.relative(result.folder, file)),
+              })),
+              warnings: result.warnings,
+            }
           );
         },
         base
@@ -500,10 +557,12 @@ export const createServer = ({ studio: given, env = process.env, base = env.CLAU
           `Only when the person asks for it: a model writes the plan on the person's own API key (${providers[0]!.name}), which costs them money, usually 0.1 to 5 US cents per set. ` +
           "Otherwise design the set yourself with design_brief and create_set, which costs nothing extra.",
         inputSchema: { ...newSet, model: z.string().optional().describe("Model id at that provider. Leave it out for the recommended one.") },
-        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+        annotations: { title: "Generate set with API key", readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
       },
       answer(async ({ screenshots, brief, device, dimensions, style, options, language, folder, model }, extra) => {
         const ai = createAi ? createAi({ model }) : new Ai({ env, model, log });
+        // Nobody should pay for a plan that can't be drawn afterwards.
+        await studio.renderer.browser();
         const report = progress(extra);
         report("Reading the screenshots", 0, 3);
         const { project: created, warnings } = await studio.create({ screenshots, brief, device, dimensions, options: designOptions(style, options), language, out: folder, base });
@@ -544,6 +603,116 @@ export const createServer = ({ studio: given, env = process.env, base = env.CLAU
               app ? `About the app: ${app}` : "Look in this project for what the app does and for whom, for example in the README or the store texts. Ask me if you find nothing.",
               languages && `Also in these languages: ${languages}`,
               "Start with design_brief. Look at the preview critically and improve the set before you show it to me. Tell me the idea and where the files are, and wait for my opinion before you export."
+            ),
+          },
+        },
+      ],
+    })
+  );
+
+  const jsonResource = (name: string, uri: string, title: string, description: string, value: () => unknown) => {
+    server.registerResource(name, uri, { title, description, mimeType: "application/json" }, async (resourceUri) => ({
+      contents: [{ uri: resourceUri.href, mimeType: "application/json", text: JSON.stringify(value(), null, 2) }],
+    }));
+  };
+
+  jsonResource("catalog-styles", "frondframe://catalog/styles", "Design styles", "Available design style presets and art-direction rules.", () => ({ styles: DESIGN_STYLES, variations: VARIATIONS }));
+  jsonResource("catalog-sizes", "frondframe://catalog/sizes", "Store sizes", "Accepted App Store and Google Play screenshot dimensions and limits.", () => ({ sizes: STORE_SIZES, limits: STORE_LIMITS }));
+  jsonResource("catalog-locales", "frondframe://catalog/locales", "Store locales", "Supported App Store and Google Play languages, BCP 47 tags, RTL flags, and script fonts.", () => ({ default: DEFAULT_LANGUAGE, locales: LOCALES }));
+  jsonResource("catalog-fonts", "frondframe://catalog/fonts", "Font library", "Curated Google Fonts available for headlines and body copy.", () => ({ fonts: FONT_LIBRARY }));
+
+  server.registerResource(
+    "project-plan",
+    new ResourceTemplate("frondframe://project/{folder}/plan", { list: undefined }),
+    { title: "Project plan", description: "Reads frondframe.json for an existing project folder (URL-encoded path).", mimeType: "application/json" },
+    async (resourceUri, variables) => {
+      const raw = Array.isArray(variables.folder) ? variables.folder[0] : variables.folder;
+      let folder: string;
+      try {
+        folder = decodeURIComponent(String(raw ?? ""));
+      } catch {
+        throw new FrondFrameError("bad_path", `"${String(raw ?? "")}" is not a valid URL-encoded project path.`, "Encode the folder path with encodeURIComponent().");
+      }
+      const opened = await studio.store.open(folder, base);
+      return { contents: [{ uri: resourceUri.href, mimeType: "application/json", text: JSON.stringify(opened.data, null, 2) }] };
+    }
+  );
+
+  server.registerPrompt(
+    "localize_screenshots",
+    {
+      title: "Localize store screenshots",
+      description: "Translates an existing FrondFrame project into one or more store languages.",
+      argsSchema: {
+        project: z.string().describe("Path of the existing FrondFrame project folder"),
+        languages: z.string().describe("Target languages, such as German, Japanese, Arabic"),
+        screenshots: z.string().optional().describe("Optional folder or note about localized app screenshots"),
+      },
+    },
+    ({ project: folder, languages, screenshots }) => ({
+      messages: [
+        {
+          role: "user",
+          content: {
+            type: "text",
+            text: lines(
+              `Localize my FrondFrame screenshot set at ${folder} into: ${languages}.`,
+              screenshots && `Localized app screenshots: ${screenshots}`,
+              "Start with read_texts to get the text IDs and character limits. Translate idiomatically for each market, preserve numbered styling tags like <1>...</1>, and call apply_translation once per language. Check the previews before finishing."
+            ),
+          },
+        },
+      ],
+    })
+  );
+
+  server.registerPrompt(
+    "audit_store_set",
+    {
+      title: "Audit a store screenshot set",
+      description: "Reviews an existing FrondFrame set for copy quality, readability, contrast, layout rhythm, and store policy risks.",
+      argsSchema: {
+        project: z.string().describe("Path of the existing FrondFrame project folder"),
+      },
+    },
+    ({ project: folder }) => ({
+      messages: [
+        {
+          role: "user",
+          content: {
+            type: "text",
+            text: lines(
+              `Audit the FrondFrame screenshot set at ${folder}.`,
+              "Call read_set first and inspect the preview like a stranger scrolling the App Store or Google Play on a phone.",
+              "Check headline clarity, length, emphasis, layout variety, visual hierarchy, readability of the app screen, contrast, and risky store claims (rankings, ratings, prices, promises). Suggest concrete improvements and wait for my approval before changing files."
+            ),
+          },
+        },
+      ],
+    })
+  );
+
+  server.registerPrompt(
+    "refresh_style",
+    {
+      title: "Refresh screenshot style",
+      description: "Restyles an existing FrondFrame set while keeping its screenshots and meaning.",
+      argsSchema: {
+        project: z.string().describe("Path of the existing FrondFrame project folder"),
+        style: z.string().describe("Target style or visual direction, e.g. Editorial, Glassmorphism, Modern Minimalist"),
+        notes: z.string().optional().describe("Additional wishes for colors, fonts, framing, or tone"),
+      },
+    },
+    ({ project: folder, style, notes: extra }) => ({
+      messages: [
+        {
+          role: "user",
+          content: {
+            type: "text",
+            text: lines(
+              `Refresh the visual style of my FrondFrame set at ${folder} to: ${style}.`,
+              extra && `Additional notes: ${extra}`,
+              "Open the set with read_set, apply the style change with update_plan (palette, fonts, type, finish, backdrop, tone, or layout), and inspect the updated preview before showing me the result."
             ),
           },
         },

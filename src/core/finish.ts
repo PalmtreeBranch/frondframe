@@ -68,16 +68,121 @@ const ALLOWED_TAGS = new Set([
   "ff-device", "ff-crop", "ff-backdrop",
 ]);
 
-const SAFE_URL = /^\s*["']?\s*(#|data:image\/(?:png|jpeg|webp|gif|svg\+xml)[;,])/i;
-const hasUnsafeUrl = (value: string): boolean =>
-  /@import|expression\s*\(|javascript:/i.test(value) ||
-  [...value.matchAll(/(?:url|image|image-set|src)\(([^)]*)/gi)].some(([, target]) => !SAFE_URL.test(target ?? ""));
+const SAFE_FRAGMENT = /^#[A-Za-z0-9_.:-]+$/;
+const SAFE_DATA_IMAGE = /^data:image\/(?:png|jpeg|webp|gif|svg\+xml)[;,]/i;
+const isSafeUrlTarget = (raw: string): boolean => {
+  const trimmed = raw.trim().replace(/^(['"])([\s\S]*)\1$/, "$2").trim();
+  return SAFE_FRAGMENT.test(trimmed) || SAFE_DATA_IMAGE.test(trimmed);
+};
+
+/** Strips CSS comments and decodes CSS backslash escapes so obfuscated functions cannot bypass checks. */
+const decodeCss = (value: string): string =>
+  value
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/\\([0-9a-fA-F]{1,6})[\t\r\n\f ]?|\\([^\r\n\f])/g, (_, hex: string | undefined, char: string | undefined) => {
+      if (hex) {
+        const code = Number.parseInt(hex, 16);
+        return code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : "\ufffd";
+      }
+      return char ?? "";
+    });
+
+/** Extracts balanced (...) arguments starting at the opening parenthesis index. */
+const readParens = (text: string, openIndex: number): { body: string; end: number } => {
+  let depth = 1;
+  let quote = "";
+  for (let i = openIndex + 1; i < text.length; i += 1) {
+    const ch = text[i]!;
+    if (quote) {
+      if (ch === "\\" && i + 1 < text.length) i += 1;
+      else if (ch === quote) quote = "";
+      continue;
+    }
+    if (ch === '"' || ch === "'") quote = ch;
+    else if (ch === "(") depth += 1;
+    else if (ch === ")") {
+      depth -= 1;
+      if (depth === 0) return { body: text.slice(openIndex + 1, i), end: i };
+    }
+  }
+  return { body: text.slice(openIndex + 1), end: text.length };
+};
+
+const splitTopLevelCommas = (text: string): string[] => {
+  const parts: string[] = [];
+  let depth = 0;
+  let quote = "";
+  let start = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i]!;
+    if (quote) {
+      if (ch === "\\" && i + 1 < text.length) i += 1;
+      else if (ch === quote) quote = "";
+      continue;
+    }
+    if (ch === '"' || ch === "'") quote = ch;
+    else if (ch === "(") depth += 1;
+    else if (ch === ")") depth = Math.max(0, depth - 1);
+    else if (ch === "," && depth === 0) {
+      parts.push(text.slice(start, i).trim());
+      start = i + 1;
+    }
+  }
+  parts.push(text.slice(start).trim());
+  return parts;
+};
+
+const hasUnsafeUrl = (value: string): boolean => {
+  const decoded = decodeCss(value);
+  if (/@import|expression\s*\(|javascript:|behavior\s*:|-moz-binding\s*:/i.test(decoded)) return true;
+  const funcPattern = /(?:^|[^A-Za-z0-9_])((?:url|image|image-set|-webkit-image-set|src))\s*\(/gi;
+  for (const match of decoded.matchAll(funcPattern)) {
+    const name = match[1]!.toLowerCase();
+    const openIndex = match.index + match[0].length - 1;
+    const { body } = readParens(decoded, openIndex);
+    if (name === "url" || name === "src") {
+      if (!isSafeUrlTarget(body)) return true;
+      continue;
+    }
+    // image() and image-set() accept multiple comma-separated candidates; every candidate must be safe.
+    const candidates = splitTopLevelCommas(body);
+    if (candidates.length === 0 || candidates.every((part) => !part)) return true;
+    for (const candidate of candidates) {
+      if (!candidate) continue;
+      // Reject bare/quoted strings unless they are safe data:image or #fragment targets.
+      const lead = candidate.trim();
+      if (/^['"]/.test(lead)) {
+        const quote = lead[0]!;
+        let close = 1;
+        while (close < lead.length && lead[close] !== quote) {
+          if (lead[close] === "\\") close += 1;
+          close += 1;
+        }
+        if (!isSafeUrlTarget(lead.slice(0, close + 1))) return true;
+        continue;
+      }
+      if (/^(?:url|src)\s*\(/i.test(lead)) {
+        if (hasUnsafeUrl(lead)) return true;
+        continue;
+      }
+      if (/^data:/i.test(lead)) {
+        const token = lead.split(/\s+/)[0]!;
+        if (!isSafeUrlTarget(token)) return true;
+        continue;
+      }
+      if (/^https?:|^\/\/|^ftp:|^file:/i.test(lead)) return true;
+      if (hasUnsafeUrl(lead)) return true;
+    }
+  }
+  return false;
+};
 
 const cleanElement = (element: HtmlElement): HtmlElement => {
   const attrs = element.attrs.flatMap(([name, value]): Array<[string, string]> => {
     const lower = name.toLowerCase();
     if (lower.startsWith("on") || ["srcdoc", "srcset", "ping", "action", "formaction", "target", "background"].includes(lower)) return [];
     if (lower === "href" || lower === "xlink:href") return value.trim().startsWith("#") ? [[name, value]] : [];
+    if (lower === "src") return isSafeUrlTarget(value) ? [[name, value]] : [];
     if (lower === "style") {
       const style = formatStyle(parseStyle(value).filter(([, entry]) => !hasUnsafeUrl(entry)));
       return style ? [[name, style]] : [];
@@ -163,6 +268,7 @@ const fillDevice = (slot: HtmlElement, context: ScreenContext): HtmlNode[] => {
   const rotate = Math.max(-30, Math.min(30, planned?.rotate ?? numberAttr(slot, "rotate") ?? 0));
   const tone: FrameTone = getAttr(slot, "tone") === "silver" ? "silver" : "black";
   const shadow = !context.options?.noShadows && getAttr(slot, "shadow") !== "off";
+  const glass = getAttr(slot, "glass") === "on";
   return parseHtml(
     buildDeviceFrame({
       device: context.device,
@@ -171,6 +277,7 @@ const fillDevice = (slot: HtmlElement, context: ScreenContext): HtmlNode[] => {
       imageAspect: context.imageAspect,
       tone,
       shadow,
+      glass,
       extraAttrs: carriedAttrs(slot),
       extraStyle: [
         ...placement(planned?.left ?? numberAttr(slot, "left"), planned?.top ?? numberAttr(slot, "top"), rotate, 10),
@@ -402,6 +509,7 @@ export const foldScreen = (html: string): FoldedScreen => {
               rotate: degrees(style),
               tone: getAttr(element, "data-ff-tone") ?? null,
               shadow: getAttr(element, "data-ff-shadow") === "off" ? "off" : null,
+              glass: getAttr(element, "data-ff-glass") === "on" ? "on" : null,
             },
             extraStyle(style, true)
           )

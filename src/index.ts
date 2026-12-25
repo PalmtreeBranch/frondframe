@@ -15,7 +15,9 @@ export { exportSet, type ExportedGroup, type ExportInput, type ExportResult } fr
 export { editWithModel, planWithModel, translateWithModel, type EditResult } from "./assist.ts";
 export { Ai, type AiOptions, type Answer, type Question, type Usage } from "./providers.ts";
 export { createServer, type ServerOptions } from "./mcp.ts";
-export { Renderer, type Rendered, type RenderJob, type RendererOptions } from "./render.ts";
+export { startMcpHttpServer, isLoopbackHost, type HttpMcpOptions, type RunningHttpMcp } from "./mcp-http.ts";
+export { Renderer, DiskFontCache, MemoryFontCache, defaultFontCacheDir, type FontCache, type FontFile, type Rendered, type RenderJob, type RendererOptions } from "./render.ts";
+export { FsProjectStore, type ProjectStore } from "./store.ts";
 export { openProject, saveProject, type Project, type ProjectData, type ScreenEdit } from "./project.ts";
 export { FrondFrameError } from "./errors.ts";
 export { type SetText } from "./set.ts";

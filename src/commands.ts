@@ -1,17 +1,20 @@
 import { spawn } from "node:child_process";
+import { readdir, stat, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { parseArgs, type ParseArgsConfig } from "node:util";
 import { editWithModel, planWithModel, translateWithModel, variationNames } from "./assist.ts";
 import { DESIGN_CHOICES, describeTopic, type Topic } from "./catalog.ts";
 import type { DesignOptions } from "./core/plan.ts";
-import { type DeviceType } from "./core/sizes.ts";
-import { VARIATIONS } from "./core/styles.ts";
+import { STORE_LIMITS, type DeviceType } from "./core/sizes.ts";
+import { findStyle, VARIATIONS } from "./core/styles.ts";
 import { FrondFrameError, toFrondFrameError } from "./errors.ts";
 import { exportSet } from "./export.ts";
-import { listPictures, readPicture } from "./files.ts";
-import { chooseFolder, readLanguage, readStyle, type Project } from "./project.ts";
+import { insidePath, listPictures, readPicture } from "./files.ts";
+import { chooseFolder, languageName, readLanguage, readSize, readStyle, type Project } from "./project.ts";
 import { Ai, configuredProviders, type AiOptions } from "./providers.ts";
+import { defaultFontCacheDir, DiskFontCache, Renderer } from "./render.ts";
+import { hasTranslation, sameShape } from "./set.ts";
 import { serverCommand, serverLine, startCommand } from "./start.ts";
 import { Studio } from "./studio.ts";
 import { VERSION } from "./version.ts";
@@ -188,25 +191,35 @@ sizes, layouts. With --screen it changes that one picture and nothing else.
 
 Options
   --screen <n>         1 is the first picture
+  --size <WxH>         Target store size for this edit (for another aspect ratio)
   --reset              Take back what was changed on --screen, so that it
                        follows the plan again. Needs no key
 ${MODEL_HELP}`,
-  options: { screen: { type: "string" }, reset: { type: "boolean" }, ...MODEL_OPTIONS },
+  options: { screen: { type: "string" }, size: { type: "string" }, reset: { type: "boolean" }, ...MODEL_OPTIONS },
   run: async (context, values, words) => {
     const { studio, cwd, note, out } = context;
     const at = oneProject(words);
     const request = words.slice(1).join(" ").trim();
     const screen = whole(values.screen, "screen", 1, 10);
+    const sizeText = text(values.size);
+    const targetSize = sizeText ? readSize(sizeText) : undefined;
+    if (targetSize && !screen) throw new UsageError("--size goes with --screen, such as --screen 1 --size 1080x2400.");
     if (values.reset) {
       if (!screen || request) throw new UsageError("--reset goes with --screen and nothing else, such as --screen 2 --reset.");
       return studio.within(
         at,
         async (project) => {
-          await studio.writeScreen(project, screen, null);
-          const drawing = await studio.draw(project, { only: [screen] });
-          drawing.screens.forEach(({ file }) => out(near(cwd, file)));
-          note(`Screen ${screen} follows the plan again.`);
-          advise(context, drawing.warnings);
+          await studio.writeScreen(project, screen, null, targetSize);
+          const designSize = readSize(project.data.dimensions);
+          if (!targetSize || sameShape(targetSize, designSize)) {
+            const drawing = await studio.draw(project, { only: [screen] });
+            drawing.screens.forEach(({ file }) => out(near(cwd, file)));
+            advise(context, drawing.warnings);
+          } else {
+            const rendered = await studio.render(project, { size: targetSize, only: [screen] });
+            advise(context, rendered.warnings);
+          }
+          note(`Screen ${screen}${targetSize ? ` (${targetSize.dimensions})` : ""} follows the plan again.`);
           return 0;
         },
         cwd
@@ -219,12 +232,18 @@ ${MODEL_HELP}`,
         const ai = openAi(context, values);
         await studio.renderer.browser();
         note(`${ai.providerName}, ${ai.modelFor("edit")}: changing ${screen ? `screen ${screen}` : "the set"}.`);
-        const { reply, changed, notes } = await editWithModel(studio, project, ai, request, { screen });
+        const { reply, changed, notes } = await editWithModel(studio, project, ai, request, { screen, size: targetSize });
         if (reply) note(reply);
         if (changed.length > 0) {
-          const drawing = await studio.draw(project, { only: changed });
-          drawing.screens.forEach(({ file }) => out(near(cwd, file)));
-          advise(context, [...notes, ...drawing.warnings]);
+          const designSize = readSize(project.data.dimensions);
+          if (targetSize && !sameShape(targetSize, designSize)) {
+            const rendered = await studio.render(project, { size: targetSize, only: changed });
+            advise(context, [...notes, ...rendered.warnings]);
+          } else {
+            const drawing = await studio.draw(project, { only: changed });
+            drawing.screens.forEach(({ file }) => out(near(cwd, file)));
+            advise(context, [...notes, ...drawing.warnings]);
+          }
           await noteOpenTranslations(context, project);
         } else note("Nothing was changed.");
         note(`Used: ${ai.describeUsage()}.`);
@@ -239,7 +258,7 @@ const noteOpenTranslations = async ({ studio, note }: Context, project: Project)
   const languages = Object.keys(project.data.translations);
   if (languages.length === 0) return;
   const texts = await studio.texts(project);
-  const open = languages.filter((language) => texts.some(({ text: source }) => !project.data.translations[language]![source]));
+  const open = languages.filter((language) => texts.some(({ text: source }) => !hasTranslation(project.data.translations[language]!, source)));
   if (open.length > 0) note(`Note: The words changed. Translate again with: ${startCommand()} translate "${project.folder}" --languages "${open.join(",")}"`);
 };
 
@@ -303,24 +322,53 @@ Options
   --sizes <list>       Sizes of the same device, such as 1320x2868,1206x2622
   --languages <list>   Only these languages
   --out <folder>       Default: export in the project. Can be your fastlane folder
+  --format <fmt>       png (default) or jpeg
+  --quality <1-100>    JPEG quality (default: 88)
   --strict             Fail when there is something to look at, for build scripts`,
-  options: { sizes: { type: "string", multiple: true }, languages: { type: "string", multiple: true }, out: { type: "string" }, strict: { type: "boolean" } },
+  options: {
+    sizes: { type: "string", multiple: true },
+    languages: { type: "string", multiple: true },
+    out: { type: "string" },
+    format: { type: "string" },
+    quality: { type: "string" },
+    strict: { type: "boolean" },
+  },
   run: async (context, values, words) => {
     const { studio, cwd, note, out } = context;
+    const rawFormat = text(values.format)?.toLowerCase() ?? "png";
+    if (rawFormat !== "png" && rawFormat !== "jpeg" && rawFormat !== "jpg") {
+      throw new UsageError(`--format takes png or jpeg, not ${rawFormat}.`);
+    }
+    const format = rawFormat === "png" ? "png" : "jpeg";
+    const quality = whole(values.quality, "quality", 1, 100);
     return studio.within(
       oneProject(words),
       async (project) => {
-        await studio.draw(project);
+        const designSize = readSize(project.data.dimensions);
+        let savedDesign = false;
         const result = await exportSet(studio, project, {
           sizes: many(values.sizes),
           languages: many(values.languages),
           out: text(values.out),
           base: cwd,
+          format,
+          quality,
           onStep: (message, done, total) => note(`${done + 1} of ${total}: ${message}`),
+          onRendered: async ({ language, size, screens }) => {
+            if (language === project.data.language && size.dimensions === designSize.dimensions && screens.length === project.data.screenshots.length) {
+              await studio.saveDrawing(project, language, screens);
+              savedDesign = true;
+            }
+          },
         });
+        const warnings = [...result.warnings];
+        if (!savedDesign) {
+          const drawing = await studio.draw(project);
+          warnings.push(...drawing.warnings);
+        }
         result.groups.forEach((group) => group.files.forEach((file) => out(near(cwd, file))));
-        advise(context, result.warnings);
-        return values.strict && result.warnings.length > 0 ? 1 : 0;
+        advise(context, warnings);
+        return values.strict && warnings.length > 0 ? 1 : 0;
       },
       cwd
     );
@@ -399,21 +447,46 @@ Options
 };
 
 const mcp: Command = {
-  summary: "Start the MCP server for Claude, Codex, VS Code, Grok Build and others",
-  usage: "frondframe mcp",
-  help: `Speaks the Model Context Protocol over standard input and output. An assistant
-starts this by itself, once you have added it.
+  summary: "Start the MCP server (stdio or Streamable HTTP)",
+  usage: "frondframe mcp [--http [--port 3847] [--host 127.0.0.1] [--token <secret>]]",
+  help: `Speaks the Model Context Protocol over standard input and output by default.
+Pass --http to run as a stateless Streamable HTTP server exposing /mcp and /health.
+
+Options
+  --http               Run over Streamable HTTP instead of stdio
+  --port <n>           HTTP port (default: 3847)
+  --host <addr>        HTTP host (default: 127.0.0.1)
+  --token <secret>     Bearer token (fallback: FRONDFRAME_MCP_TOKEN;
+                       required when binding a non-loopback host)
 
 Claude Code
   claude mcp add --scope user frondframe -- ${serverLine()}
 
-Codex
-  codex mcp add frondframe -- ${serverLine()}
+More clients (including ChatGPT, Copilot, Cursor, VS Code, Antigravity)
+  ${startCommand()} mcp-config all
 
 Others, in their settings file
 ${JSON.stringify({ mcpServers: { frondframe: serverCommand() } }, null, 2).replace(/^/gm, "  ")}`,
-  options: {},
-  run: async ({ env, cwd, note, studio }) => {
+  options: { http: { type: "boolean" }, port: { type: "string" }, host: { type: "string" }, token: { type: "string" } },
+  run: async ({ env, cwd, note, studio }, values) => {
+    if (values.http) {
+      const { startMcpHttpServer } = await import("./mcp-http.ts");
+      const port = whole(values.port, "port", 0, 65_535) ?? 3847;
+      const host = text(values.host) ?? "127.0.0.1";
+      const token = text(values.token) ?? env.FRONDFRAME_MCP_TOKEN?.trim();
+      const running = await startMcpHttpServer({ env, base: env.CLAUDE_PROJECT_DIR || cwd, log: note, studio, host, port, token });
+      note(`FrondFrame MCP listening at ${running.url}`);
+      note(`Health check: ${running.healthUrl}`);
+      if (token) note("Auth: Bearer token enabled.");
+      else note("Auth: loopback-only (pass --token or set FRONDFRAME_MCP_TOKEN to expose remotely).");
+      await new Promise<void>((resolve) => {
+        const stop = () => resolve();
+        process.once("SIGINT", stop);
+        process.once("SIGTERM", stop);
+      });
+      await running.close();
+      return 0;
+    }
     const [{ createServer }, { StdioServerTransport }] = await Promise.all([import("./mcp.ts"), import("@modelcontextprotocol/sdk/server/stdio.js")]);
     // Standard output belongs to the protocol. A stray line of some library would break it.
     console.log = console.info = console.debug = console.error;
@@ -427,12 +500,311 @@ ${JSON.stringify({ mcpServers: { frondframe: serverCommand() } }, null, 2).repla
   },
 };
 
+const MCP_CLIENTS = ["claude-desktop", "claude-code", "chatgpt", "copilot", "cursor", "vscode", "antigravity"] as const;
+type McpClient = (typeof MCP_CLIENTS)[number];
+
+const formatMcpConfig = (client: McpClient, httpUrl?: string): string => {
+  const stdio = serverCommand();
+  const line = serverLine();
+  const remote = httpUrl ? { url: httpUrl, headers: { Authorization: "Bearer ${FRONDFRAME_MCP_TOKEN}" } } : null;
+  const snippets: Record<McpClient, () => string> = {
+    "claude-code": () =>
+      httpUrl
+        ? `# Claude Code\nclaude mcp add --transport http --scope user frondframe "${httpUrl}" --header "Authorization: Bearer \${FRONDFRAME_MCP_TOKEN}"`
+        : `# Claude Code\nclaude mcp add --scope user frondframe -- ${line}`,
+    "claude-desktop": () =>
+      `# Claude Desktop (claude_desktop_config.json)\n${JSON.stringify({ mcpServers: { frondframe: httpUrl ? { url: httpUrl, headers: remote!.headers } : stdio } }, null, 2)}`,
+    chatgpt: () =>
+      httpUrl
+        ? `# ChatGPT (Settings -> Connectors -> Add custom MCP server)\nURL: ${httpUrl}\nAuth: Bearer token (value of FRONDFRAME_MCP_TOKEN)`
+        : `# ChatGPT (Connectors require Streamable HTTP)\n# Start FrondFrame over HTTP first:\n${startCommand()} mcp --http --host 0.0.0.0 --token <secret>\n# Then add the HTTPS tunnel/URL ending in /mcp under Settings -> Connectors.`,
+    copilot: () =>
+      `# GitHub Copilot CLI (~/.copilot/mcp-config.json)\n${JSON.stringify({ mcpServers: { frondframe: httpUrl ? { type: "http", ...remote } : { type: "stdio", ...stdio, tools: ["*"] } } }, null, 2)}`,
+    cursor: () =>
+      `# Cursor (~/.cursor/mcp.json or .cursor/mcp.json)\n${JSON.stringify({ mcpServers: { frondframe: httpUrl ? { type: "http", ...remote } : { type: "stdio", ...stdio } } }, null, 2)}`,
+    vscode: () =>
+      `# VS Code (.vscode/mcp.json)\n${JSON.stringify({ servers: { frondframe: httpUrl ? { type: "http", ...remote } : { type: "stdio", ...stdio } } }, null, 2)}`,
+    antigravity: () =>
+      `# Antigravity (~/.gemini/antigravity/mcp_config.json)\n${JSON.stringify({ mcpServers: { frondframe: httpUrl ? { serverUrl: httpUrl, headers: remote!.headers } : stdio } }, null, 2)}`,
+  };
+  return snippets[client]();
+};
+
+const mcpConfig: Command = {
+  summary: "Print ready-to-paste MCP config for AI assistants",
+  usage: "frondframe mcp-config [client|all] [--http <url>]",
+  help: `Prints MCP setup snippets for: ${MCP_CLIENTS.join(", ")}, or all.
+
+Options
+  --http <url>         Generate remote Streamable HTTP config (e.g. https://host/mcp)`,
+  options: { http: { type: "string" } },
+  run: async ({ out }, values, words) => {
+    const requested = (words[0] ?? "all").trim().toLowerCase();
+    const httpUrl = text(values.http);
+    if (httpUrl && (!URL.canParse(httpUrl) || !/^https?:$/.test(new URL(httpUrl).protocol))) {
+      throw new UsageError(`--http takes an http:// or https:// URL, not ${httpUrl}.`);
+    }
+    if (requested === "all") {
+      out(MCP_CLIENTS.map((client) => formatMcpConfig(client, httpUrl)).join("\n\n"));
+      return 0;
+    }
+    if (!(MCP_CLIENTS as readonly string[]).includes(requested)) {
+      throw new UsageError(`Unknown client "${requested}". Use one of: ${MCP_CLIENTS.join(", ")}, or all.`);
+    }
+    out(formatMcpConfig(requested as McpClient, httpUrl));
+    return 0;
+  },
+};
+
+const validate: Command = {
+  summary: "Check a project without starting a browser",
+  usage: "frondframe validate <project> [--strict]",
+  help: `Checks frondframe.json, screenshot files, plan completeness, translations
+and store limits. Needs no browser and no API key.
+
+Options
+  --strict             Fail on warnings as well as errors`,
+  options: { strict: { type: "boolean" } },
+  run: async ({ studio, cwd, out, note }, values, words) => {
+    const at = oneProject(words);
+    return studio.within(
+      at,
+      async (project) => {
+        const { folder, data } = project;
+        const size = readSize(data.dimensions);
+        const errors: string[] = [];
+        const warnings: string[] = [];
+
+        for (const [index, rel] of data.screenshots.entries()) {
+          try {
+            const pic = await readPicture(await insidePath(folder, rel));
+            if (pic.info.width < size.width * 0.55) {
+              warnings.push(`Screenshot ${index + 1} (${rel}) is only ${pic.info.width} px wide and may look soft at ${size.dimensions}.`);
+            }
+          } catch (error) {
+            errors.push(`Screenshot ${index + 1} (${rel}): ${toFrondFrameError(error).message}`);
+          }
+        }
+        for (const [lang, list] of Object.entries(data.localizedScreenshots)) {
+          for (const [index, rel] of list.entries()) {
+            if (!rel) continue;
+            try {
+              await readPicture(await insidePath(folder, rel));
+            } catch (error) {
+              errors.push(`Localized screenshot ${lang} #${index + 1} (${rel}): ${toFrondFrameError(error).message}`);
+            }
+          }
+        }
+
+        const limits = STORE_LIMITS[size.store];
+        const count = data.screenshots.length;
+        if (count < limits.min) warnings.push(`Store asks for at least ${limits.min} screenshots, this set has ${count}.`);
+        if (count > limits.max) warnings.push(`Store takes at most ${limits.max} screenshots, screens ${limits.max + 1} to ${count} would be skipped.`);
+
+        if (!data.plan) {
+          errors.push("The project has no plan yet.");
+        } else {
+          if (data.plan.screens.length !== count) errors.push(`Plan has ${data.plan.screens.length} screens, but there are ${count} screenshots.`);
+          for (const [role, rel] of [
+            ["displayFile", data.plan.fonts.displayFile],
+            ["textFile", data.plan.fonts.textFile],
+          ] as const) {
+            if (!rel) continue;
+            try {
+              if (studio.store.readBytes) await studio.store.readBytes(folder, rel);
+              else await insidePath(folder, rel);
+            } catch (error) {
+              errors.push(`Custom font ${role} (${rel}): ${toFrondFrameError(error).message}`);
+            }
+          }
+          const expectedTexts: string[] = [];
+          if (!data.options.noText) {
+            data.plan.screens.forEach((screen, index) => {
+              if (!screen.headline) warnings.push(`Screen ${index + 1} has no headline.`);
+              if (screen.headline) expectedTexts.push(screen.headline);
+              if (screen.subheadline) expectedTexts.push(screen.subheadline);
+            });
+          }
+          for (const [language, dict] of Object.entries(data.translations)) {
+            const missing = expectedTexts.filter((entry) => !hasTranslation(dict, entry));
+            if (missing.length > 0) warnings.push(`Missing ${language} translation for: ${missing.slice(0, 4).map((s) => `"${s}"`).join(", ")}${missing.length > 4 ? ", …" : ""}.`);
+          }
+        }
+
+        for (const error of errors) note(`Error: ${error}`);
+        for (const warning of warnings) note(`Warning: ${warning}`);
+        const languages = [data.language, ...Object.keys(data.translations)].length;
+        if (errors.length === 0) out(`Valid: ${count} ${count === 1 ? "screen" : "screens"}, ${size.dimensions}, ${languages} ${languages === 1 ? "language" : "languages"}, ${warnings.length} ${warnings.length === 1 ? "warning" : "warnings"}.`);
+        return errors.length > 0 || (values.strict && warnings.length > 0) ? 1 : 0;
+      },
+      cwd
+    );
+  },
+};
+
+const titleFromFilename = (file: string, index: number): string => {
+  const stem = path
+    .basename(file, path.extname(file))
+    .replace(/^\d+[-_.\s]*/, "")
+    .replace(/[-_]+/g, " ")
+    .trim();
+  if (!stem) return `Screen ${index + 1}`;
+  return stem.charAt(0).toUpperCase() + stem.slice(1);
+};
+
+const escapeHtmlText = (value: string): string =>
+  value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+
+const initCommand: Command = {
+  summary: "Create a starter project without an API key",
+  usage: "frondframe init [dir] [--screenshots <path>] [--brief <text>] [--style <name>] [--device <kind>] [--size <WxH>] [--language <name>] [--out <folder>]",
+  help: `Creates a ready-to-render frondframe.json with a starter plan derived from
+your screenshots and chosen style. Needs no API key and no browser.
+
+Options
+  --screenshots <path> Folder or screenshot files (default: <dir>/screenshots or <dir>)
+  --brief <text>       Short description of the app
+  --style <name>       Design style preset (see: frondframe styles)
+  --device <kind>      iphone, ipad, android or android-tablet
+  --size <WxH>         Design canvas size (see: frondframe sizes)
+  --language <name>    Language of the headlines (default: en-US)
+  --out <folder>       Where to save the new project`,
+  options: {
+    screenshots: { type: "string" },
+    brief: { type: "string" },
+    style: { type: "string" },
+    device: { type: "string" },
+    size: { type: "string" },
+    language: { type: "string" },
+    out: { type: "string" },
+  },
+  run: async ({ studio, cwd, out, note }, values, words) => {
+    const dir = path.resolve(cwd, words[0] ?? ".");
+    let sourcePath = text(values.screenshots);
+    if (!sourcePath) {
+      const sub = path.join(dir, "screenshots");
+      const subEntries = await readdir(sub).catch(() => [] as string[]);
+      const hasSubImages = subEntries.some((name) => !name.startsWith(".") && /\.(?:png|jpe?g|webp)$/i.test(name));
+      sourcePath = hasSubImages ? sub : dir;
+    }
+    const styleName = readStyle(text(values.style));
+    const style = findStyle(styleName);
+    const device = text(values.device) as DeviceType | undefined;
+    if (device && !["iphone", "ipad", "android", "android-tablet"].includes(device)) {
+      throw new UsageError(`--device takes iphone, ipad, android or android-tablet, not ${device}.`);
+    }
+    const rawSize = text(values.size);
+    const dimensions = rawSize ? readSize(rawSize).dimensions : undefined;
+    const { project, warnings } = await studio.create({
+      screenshots: [sourcePath],
+      brief: text(values.brief) ?? "",
+      device,
+      dimensions,
+      options: styleName ? { selectedStyle: styleName } : {},
+      language: text(values.language),
+      out: text(values.out) ?? (words[0] ? path.join(dir, "frondframe") : undefined),
+      base: cwd,
+    });
+    const displayFont = style?.fonts[0] ?? "Bricolage Grotesque";
+    const starterLayouts = ["hero", "full", "flip"] as const;
+    const starterPlan = {
+      concept: style ? `${style.name} starter layout for your app.` : "Clean starter layout ready to customize.",
+      fonts: { display: displayFont, text: "Inter" },
+      type: { weight: 700, case: "sentence", align: "center", emphasis: "color" },
+      palette: { paper: "#f4f2ec", ink: "#141614", deep: "#18241e", onDeep: "#f6f5f0", accent: "#2f7d57" },
+      finish: styleName === "Glassmorphism" ? "glass" : styleName === "Neo-Brutalism" ? "outline" : styleName === "Cyberpunk / Neon" ? "glow" : "flat",
+      backdrop: [],
+      screens: project.data.screenshots.map((file, index) => ({
+        headline: titleFromFilename(file, index),
+        emphasis: "",
+        subheadline: "",
+        layout: starterLayouts[index % starterLayouts.length],
+        tone: index % 2 === 0 ? "paper" : "deep",
+        frame: index % 2 === 0 ? "black" : "silver",
+        focus: null,
+      })),
+    };
+    await studio.setPlan(project, starterPlan);
+    out(near(cwd, project.folder));
+    warnings.forEach((warning) => note(`Warning: ${warning}`));
+    note(`Created ${project.data.screenshots.length} ${project.data.screenshots.length === 1 ? "screen" : "screens"} at ${project.data.dimensions}.`);
+    note(`Next: ${startCommand()} validate "${near(cwd, project.folder)}" && ${startCommand()} render "${near(cwd, project.folder)}"`);
+    return 0;
+  },
+};
+
+const previewCommand: Command = {
+  summary: "Render a side-by-side contact sheet PNG or HTML gallery",
+  usage: "frondframe preview [project] [--language <name>] [--size <WxH>] [--width <px>] [--html] [--out <file>]",
+  help: `Renders all screens of a project side-by-side into a single PNG contact sheet
+for quick review and pull requests, or a self-contained HTML gallery with --html.
+
+Options
+  --language <name>    Preview a translated language (default: source language)
+  --size <WxH>         Store size to preview (default: design size)
+  --width <px>         Width per screen in the contact sheet (default: 420)
+  --html               Write a self-contained HTML gallery instead of a PNG sheet
+  --out <file>         Output file path (default: <project>/preview.png or preview.html)`,
+  options: {
+    language: { type: "string" },
+    size: { type: "string" },
+    width: { type: "string" },
+    html: { type: "boolean" },
+    out: { type: "string" },
+  },
+  run: async (context, values, words) => {
+    const { studio, cwd, out, note } = context;
+    const at = words[0] ?? ".";
+    const width = whole(values.width, "width", 120, 1400) ?? 420;
+    const asHtml = Boolean(values.html);
+    return studio.within(
+      at,
+      async (project) => {
+        const size = text(values.size) ? readSize(text(values.size)!) : readSize(project.data.dimensions);
+        const language = text(values.language) ? readLanguage(text(values.language)!) : project.data.language;
+        const rendered = await studio.render(project, { size, language });
+        const target = text(values.out)
+          ? path.resolve(cwd, text(values.out)!)
+          : path.join(project.folder, asHtml ? "preview.html" : "preview.png");
+        const parentExists = await stat(path.dirname(target)).then((s) => s.isDirectory(), () => false);
+        if (!parentExists) {
+          throw new FrondFrameError("file_not_found", `Output folder ${path.dirname(target)} does not exist.`, "Create the folder first or choose another --out path.");
+        }
+        if (asHtml) {
+          const cards = rendered.screens.map(({ screen, png }) => {
+            const planScreen = project.data.plan?.screens[screen - 1];
+            const b64 = Buffer.from(png).toString("base64");
+            const headline = escapeHtmlText(planScreen?.headline || `Screen ${screen}`);
+            const sub = escapeHtmlText(planScreen?.subheadline || "");
+            return `<figure style="margin:0;background:#fff;border:1px solid #e5e7eb;border-radius:14px;padding:12px;display:flex;flex-direction:column;gap:8px"><img src="data:image/png;base64,${b64}" alt="Screen ${screen}" style="width:100%;height:auto;border-radius:8px;display:block"><figcaption style="font-size:13px;color:#111827"><strong>${screen}. ${headline}</strong>${sub ? `<div style="color:#6b7280;margin-top:2px">${sub}</div>` : ""}</figcaption></figure>`;
+          });
+          const title = `FrondFrame Preview — ${languageName(language)} (${size.dimensions})`;
+          const doc = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtmlText(title)}</title></head><body style="margin:0;padding:32px;background:#f5f5f4;font-family:system-ui,-apple-system,sans-serif"><header style="margin-bottom:24px"><h1 style="margin:0;font-size:20px">${escapeHtmlText(title)}</h1><p style="margin:4px 0 0;color:#6b7280;font-size:14px">${rendered.screens.length} screens · ${escapeHtmlText(project.data.plan?.concept || "")}</p></header><main style="display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:18px;align-items:start">${cards.join("")}</main></body></html>\n`;
+          await writeFile(target, doc, "utf8");
+        } else {
+          const sheet = await studio.renderer.sheet(rendered.screens.map(({ png }) => png), { width, gap: 16, format: "png" });
+          await writeFile(target, sheet);
+        }
+        out(near(cwd, target));
+        advise(context, rendered.warnings);
+        note(`Preview saved (${rendered.screens.length} screens, ${languageName(language)}, ${size.dimensions}).`);
+        return 0;
+      },
+      cwd
+    );
+  },
+};
+
 const COMMANDS: Record<string, Command> = {
   mcp,
+  "mcp-config": mcpConfig,
+  init: initCommand,
   generate,
   edit,
   translate,
   render,
+  preview: previewCommand,
+  validate,
   sizes: topic("sizes", "List the sizes the stores accept"),
   styles: topic("styles", "List the design styles"),
   layouts: topic("layouts", "List the layouts of a screen"),
@@ -441,7 +813,7 @@ const COMMANDS: Record<string, Command> = {
   doctor,
   "install-browser": installBrowser,
 };
-const ALIASES: Record<string, string> = { export: "render", locales: "languages" };
+const ALIASES: Record<string, string> = { export: "render", locales: "languages", check: "validate" };
 
 const overview = (): string => `FrondFrame ${VERSION}
 Turns screenshots of a mobile app into App Store and Google Play pictures.
@@ -484,7 +856,9 @@ export const run = async (argv: string[], surroundings: Surroundings = {}): Prom
   }
 
   // The server keeps the browser for a while, so a second request does not wait for it again.
-  const studio = surroundings.studio ?? new Studio({ env, log: note, idleMs: command === mcp ? 5 * 60_000 : 0 });
+  const fontCache = env.FRONDFRAME_NO_FONT_CACHE === "1" ? undefined : new DiskFontCache(defaultFontCacheDir(env));
+  const renderer = surroundings.studio ? undefined : new Renderer({ env, log: note, idleMs: command === mcp ? 5 * 60_000 : 0, ...(fontCache ? { fontCache } : {}) });
+  const studio = surroundings.studio ?? new Studio({ env, log: note, renderer });
   try {
     let parsed;
     try {

@@ -41,7 +41,7 @@ export type ScreenPlan = {
 
 export type SetPlan = {
   concept: string;
-  fonts: { display: string; text: string };
+  fonts: { display: string; text: string; displayFile?: string; textFile?: string };
   type: { weight: number; case: "sentence" | "upper"; align: "left" | "center"; emphasis: Emphasis };
   /** Factors on top of the sizes a layout picks. 1 changes nothing. */
   size: { headline: number; device: number };
@@ -139,13 +139,39 @@ const normalizeFocus = (value: unknown): Focus | null => {
   return { ...region, label: text(value.label, 60), ...(Number.isFinite(radius) ? { radius } : {}), ...(lines.length > 0 ? { lines } : {}) };
 };
 
+/** Finds `emphasis` inside `headline` case-insensitively without slicing at mismatched Unicode case-folding offsets. */
+export const findEmphasisRange = (headline: string, emphasis: string): [start: number, end: number] | null => {
+  if (!emphasis || !headline) return null;
+  const direct = headline.toLowerCase().indexOf(emphasis.toLowerCase());
+  if (direct !== -1 && headline.toLowerCase().length === headline.length && emphasis.toLowerCase().length === emphasis.length) {
+    return [direct, direct + emphasis.length];
+  }
+  const needle = emphasis.toLocaleLowerCase();
+  const units = Array.from(headline);
+  let lowered = "";
+  const charStarts: number[] = [];
+  let pos = 0;
+  for (const unit of units) {
+    const low = unit.toLocaleLowerCase();
+    lowered += low;
+    for (let i = 0; i < low.length; i += 1) charStarts.push(pos);
+    pos += unit.length;
+  }
+  const found = lowered.indexOf(needle);
+  if (found === -1) return null;
+  const start = charStarts[found]!;
+  const endCharIdx = found + needle.length;
+  const end = endCharIdx >= charStarts.length ? headline.length : charStarts[endCharIdx]!;
+  return end > start ? [start, end] : null;
+};
+
 const normalizeScreen = (value: unknown): ScreenPlan => {
   const source = isObject(value) ? value : {};
   const headline = text(source.headline, 64).replace(/[.!]+$/, "");
   const emphasis = text(source.emphasis, 40).replace(/[.!]+$/, "");
   return {
     headline,
-    emphasis: emphasis && headline.toLowerCase().includes(emphasis.toLowerCase()) ? emphasis : "",
+    emphasis: emphasis && findEmphasisRange(headline, emphasis) ? emphasis : "",
     subheadline: text(source.subheadline, 96).replace(/(?<!\.)[.]$/, ""),
     layout: oneOf(source.layout, LAYOUT_IDS, "hero"),
     tone: oneOf(source.tone, ["paper", "deep", "accent"] as const, "paper"),
@@ -166,6 +192,20 @@ export const normalizePlan = (input: unknown, screenCount: number, options: Desi
   const display = findFont(fonts.display) ?? findFont(DEFAULT_DISPLAY_FONT)!;
   const requestedText = findFont(fonts.text);
   const body = requestedText?.text ? requestedText : findFont(display.text ? display.family : DEFAULT_TEXT_FONT)!;
+  const fontFile = (value: unknown): string | undefined => {
+    if (typeof value !== "string") return undefined;
+    const trimmed = value.trim();
+    return trimmed && trimmed.length <= 300 && /\.(?:woff2|ttf|otf)$/i.test(trimmed) ? trimmed : undefined;
+  };
+  const customFamily = (value: unknown, fallback: string): string => {
+    if (typeof value !== "string") return fallback;
+    const cleaned = value.replace(/["'\\\r\n;{}]/g, "").trim().slice(0, 80);
+    return cleaned || fallback;
+  };
+  const displayFile = fontFile(fonts.displayFile);
+  const textFile = fontFile(fonts.textFile);
+  const displayName = displayFile ? customFamily(fonts.display, display.family) : display.family;
+  const textName = textFile ? customFamily(fonts.text, body.family) : body.family;
 
   const paper = normalizeHex(colors.paper, DEFAULT_PALETTE.paper);
   const deep = normalizeHex(colors.deep, DEFAULT_PALETTE.deep);
@@ -180,7 +220,12 @@ export const normalizePlan = (input: unknown, screenCount: number, options: Desi
   return applyOptions(
     {
       concept: text(source.concept, 400),
-      fonts: { display: display.family, text: body.family },
+      fonts: {
+        display: displayName,
+        text: textName,
+        ...(displayFile ? { displayFile } : {}),
+        ...(textFile ? { textFile } : {}),
+      },
       type: {
         weight: Math.round(number(type.weight, display.weights[0], display.weights[1], Math.min(700, display.weights[1])) / 100) * 100,
         case: oneOf(type.case, ["sentence", "upper"] as const, "sentence"),
@@ -233,7 +278,7 @@ export const mergePlan = (plan: SetPlan, changes: unknown, options: DesignOption
     return {
       ...screen,
       headline,
-      emphasis: headline.toLowerCase().includes(emphasis.toLowerCase()) ? emphasis : "",
+      emphasis: findEmphasisRange(headline, emphasis) ? emphasis : "",
       subheadline: "subheadline" in entry ? screen.subheadline : before.subheadline,
     };
   });

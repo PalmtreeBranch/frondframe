@@ -178,3 +178,63 @@ test("what a plan loses on the way in is said", () => {
   for (const words of [/4 screens, the set has 3/, /Papyrus is not in the font library/, /accent is "tomato"/, /"somewhere else" does not stand/, /"zigzag"/, /was cut to/, /no usable "focus"/]) assert.match(notes, words);
   assert.deepEqual(planNotes(PLAN, normalizePlan(PLAN, 3)), []);
 });
+
+test("malformed file:// URIs fail with FrondFrameError and translation checks ignore tags", async () => {
+  const { toAbsolute } = await import("../src/files.ts");
+  const { hasTranslation } = await import("../src/set.ts");
+  assert.throws(() => toAbsolute("file://not a host/path"), failsWith("bad_path"));
+  assert.equal(hasTranslation({ "Water at the right moment": "Gießen im richtigen Moment" }, "Water at the <1>right moment</1>"), true);
+  assert.equal(hasTranslation({ "Water at the right moment": "  " }, "Water at the <1>right moment</1>"), false);
+});
+
+test("Studio works with an in-memory ProjectStore without writing to disk", async () => {
+  const { Studio } = await import("../src/studio.ts");
+  const projects = new Map<string, ReturnType<typeof parseProject>>();
+  const assets = new Map<string, Awaited<ReturnType<typeof readPicture>>>();
+  const outputs = new Map<string, Uint8Array>();
+  const memoryStore = {
+    resolveLocation: (location: string) => location,
+    chooseFolder: async (_first: string, out?: string) => out ?? "mem://proj",
+    open: async (location: string) => ({ folder: location, data: structuredClone(projects.get(location)!) }),
+    save: async (project: { folder: string; data: ReturnType<typeof parseProject> }) => {
+      projects.set(project.folder, structuredClone(project.data));
+    },
+    storePictures: async (folder: string, pictures: Array<Awaited<ReturnType<typeof readPicture>>>, subfolder = "screenshots") =>
+      pictures.map((pic, i) => {
+        const key = `${subfolder}/${i + 1}.png`;
+        assets.set(`${folder}/${key}`, pic);
+        return key;
+      }),
+    readAsset: async (folder: string, rel: string) => assets.get(`${folder}/${rel}`)!,
+    writeOutput: async (folder: string, rel: string, bytes: Uint8Array) => {
+      const uri = `${folder}/${rel}`;
+      outputs.set(uri, bytes);
+      return uri;
+    },
+    removeOutputs: async () => {},
+  };
+  const studio = new Studio({ store: memoryStore });
+  const { project } = await studio.create({ screenshots: [path.join(SHOTS, "01-today.png")], out: "mem://app" });
+  await studio.setPlan(project, { ...PLAN, screens: [PLAN.screens[0]] });
+  const saved = await studio.within("mem://app", async (loaded) => {
+    assert.equal(loaded.data.screenshots.length, 1);
+    return studio.saveDrawing(loaded, loaded.data.language, [{ screen: 1, png: new Uint8Array([1, 2, 3]) }]);
+  });
+  assert.equal(saved[0]!.file, "mem://app/screens/01.png");
+  assert.deepEqual(outputs.get("mem://app/screens/01.png"), new Uint8Array([1, 2, 3]));
+});
+
+test("custom local font paths stay inside the project folder", async (t) => {
+  const folder = await tempFolder(t);
+  const set = path.join(folder, "set");
+  await cp(EXAMPLE, set, { recursive: true });
+  const file = path.join(set, "frondframe.json");
+  const data = JSON.parse(await readFile(file, "utf8"));
+  data.plan.fonts.display = "BrandSans";
+  data.plan.fonts.displayFile = "../../etc/brand.woff2";
+  await writeFile(file, JSON.stringify(data));
+  await assert.rejects(openProject(set), failsWith("outside_folder"));
+
+  const { FsProjectStore } = await import("../src/store.ts");
+  await assert.rejects(new FsProjectStore().readBytes(set, "fonts/missing.woff2"), failsWith("file_not_found"));
+});
