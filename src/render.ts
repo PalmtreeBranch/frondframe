@@ -1,4 +1,7 @@
 import { createHash } from "node:crypto";
+import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import path from "node:path";
 import type { APIRequestContext, Browser, BrowserContext, LaunchOptions, Page, Route } from "playwright-core";
 import { buildScreenDocument, type ReadyReport } from "./core/document.ts";
 import { encodeRgbPng, readImageInfo } from "./core/png.ts";
@@ -13,11 +16,111 @@ import { startCommand } from "./start.ts";
  * from Google Fonts.
  */
 
+export type FontFile = { body: Buffer; type: string };
+
+/** Plug-in cache for fetched Google Fonts CSS and WOFF2 files. */
+export interface FontCache {
+  get(address: string): Promise<FontFile | null>;
+  set(address: string, file: FontFile): Promise<void>;
+}
+
+/** Bounded in-memory LRU font cache. */
+export class MemoryFontCache implements FontCache {
+  readonly #maxEntries: number;
+  readonly #entries = new Map<string, FontFile>();
+
+  constructor(maxEntries = 128) {
+    this.#maxEntries = Math.max(1, maxEntries);
+  }
+
+  async get(address: string): Promise<FontFile | null> {
+    const found = this.#entries.get(address);
+    if (!found) return null;
+    this.#entries.delete(address);
+    this.#entries.set(address, found);
+    return found;
+  }
+
+  async set(address: string, file: FontFile): Promise<void> {
+    this.#entries.delete(address);
+    this.#entries.set(address, file);
+    while (this.#entries.size > this.#maxEntries) {
+      const oldest = this.#entries.keys().next().value;
+      if (oldest === undefined) break;
+      this.#entries.delete(oldest);
+    }
+  }
+}
+
+/** OS-appropriate persistent cache directory for downloaded Google Fonts. */
+export const defaultFontCacheDir = (env: NodeJS.ProcessEnv = process.env): string => {
+  if (env.XDG_CACHE_HOME?.trim()) return path.join(env.XDG_CACHE_HOME.trim(), "frondframe", "fonts");
+  if (process.platform === "darwin") return path.join(homedir(), "Library", "Caches", "frondframe", "fonts");
+  if (process.platform === "win32" && env.LOCALAPPDATA?.trim()) return path.join(env.LOCALAPPDATA.trim(), "frondframe", "fonts");
+  return path.join(homedir(), ".cache", "frondframe", "fonts");
+};
+
+/** Persistent disk-backed font cache with an in-memory LRU front layer. */
+export class DiskFontCache implements FontCache {
+  readonly #dir: string;
+  readonly #memory: MemoryFontCache;
+
+  constructor(dir = defaultFontCacheDir(), maxMemoryEntries = 128) {
+    this.#dir = dir;
+    this.#memory = new MemoryFontCache(maxMemoryEntries);
+  }
+
+  #paths(address: string): { data: string; meta: string } {
+    const hash = createHash("sha256").update(address).digest("hex");
+    return { data: path.join(this.#dir, `${hash}.bin`), meta: path.join(this.#dir, `${hash}.json`) };
+  }
+
+  async get(address: string): Promise<FontFile | null> {
+    const cached = await this.#memory.get(address);
+    if (cached) return cached;
+    const { data, meta } = this.#paths(address);
+    try {
+      const [body, rawMeta] = await Promise.all([readFile(data), readFile(meta, "utf8")]);
+      const parsed = JSON.parse(rawMeta) as { type?: string };
+      const file: FontFile = { body, type: typeof parsed.type === "string" ? parsed.type : "application/octet-stream" };
+      await this.#memory.set(address, file);
+      return file;
+    } catch {
+      return null;
+    }
+  }
+
+  async set(address: string, file: FontFile): Promise<void> {
+    await this.#memory.set(address, file);
+    const { data, meta } = this.#paths(address);
+    try {
+      await mkdir(this.#dir, { recursive: true });
+      const suffix = `.${process.pid}-${Date.now()}.tmp`;
+      await writeFile(data + suffix, file.body);
+      await rename(data + suffix, data).catch(async (error) => {
+        await unlink(data + suffix).catch(() => {});
+        throw error;
+      });
+      await writeFile(meta + suffix, JSON.stringify({ type: file.type }));
+      await rename(meta + suffix, meta).catch(async (error) => {
+        await unlink(meta + suffix).catch(() => {});
+        throw error;
+      });
+    } catch {
+      // Cache persistence is best-effort.
+    }
+  }
+}
+
 export type RendererOptions = {
   env?: NodeJS.ProcessEnv;
   log?: (message: string) => void;
   /** Closes the browser after this many milliseconds without work. 0 keeps it open until close(). */
   idleMs?: number;
+  /** Maximum pages rendered concurrently. Defaults to 3. */
+  parallelPages?: number;
+  /** Cache for downloaded Google Fonts. Defaults to an in-memory LRU cache. */
+  fontCache?: FontCache;
   /** Replaced in tests. */
   launch?: (options: LaunchOptions) => Promise<Browser>;
 };
@@ -152,7 +255,6 @@ export const openBrowser = async (
 
 const closed = () => new FrondFrameError("closed", "The browser was closed.", "Start again with a new Studio or Renderer.");
 
-type FontFile = { body: Buffer; type: string };
 type ImageBytes = { bytes: Uint8Array; info: { type: string } };
 
 const dataUrl = ({ bytes, info }: ImageBytes): string => `data:image/${info.type};base64,${Buffer.from(bytes).toString("base64")}`;
@@ -161,8 +263,10 @@ export class Renderer {
   readonly #env: NodeJS.ProcessEnv;
   readonly #log: (message: string) => void;
   readonly #idleMs: number;
+  readonly #parallelPages: number;
+  readonly #fontCache: FontCache;
   readonly #launch: ((options: LaunchOptions) => Promise<Browser>) | undefined;
-  readonly #fonts = new Map<string, Promise<FontFile | null>>();
+  readonly #fontsInFlight = new Map<string, Promise<FontFile | null>>();
   readonly #waiting: Array<() => void> = [];
   #open: Promise<{ found: FoundBrowser; context: BrowserContext; tools: Page }> | null = null;
   #requests: Promise<APIRequestContext> | null = null;
@@ -175,6 +279,8 @@ export class Renderer {
     this.#env = options.env ?? process.env;
     this.#log = options.log ?? (() => {});
     this.#idleMs = options.idleMs ?? 0;
+    this.#parallelPages = Math.max(1, Math.floor(options.parallelPages ?? PARALLEL_PAGES));
+    this.#fontCache = options.fontCache ?? new MemoryFontCache();
     this.#launch = options.launch;
   }
 
@@ -325,7 +431,12 @@ export class Renderer {
     if (this.#open) return this.#open;
     // A browser that ends late must not take a newer one along.
     const forget = () => {
-      if (this.#open === opening) this.#open = null;
+      if (this.#open === opening) {
+        this.#open = null;
+        const staleRequests = this.#requests;
+        this.#requests = null;
+        void staleRequests?.then((context) => context.dispose()).catch(() => {});
+      }
     };
     const opening = (async () => {
       const { chromium } = await import("playwright-core");
@@ -352,25 +463,31 @@ export class Renderer {
   }
 
   #font(address: string): Promise<FontFile | null> {
-    const known = this.#fonts.get(address);
-    if (known) return known;
+    const inFlight = this.#fontsInFlight.get(address);
+    if (inFlight) return inFlight;
     const loading = (async (): Promise<FontFile | null> => {
+      const cached = await this.#fontCache.get(address);
+      if (cached) return cached;
       try {
         this.#requests ??= import("playwright-core").then(({ request }) => {
           const proxy = proxyFromEnv(this.#env);
           return request.newContext({ userAgent: FONT_USER_AGENT, ...(proxy ? { proxy } : {}) });
         });
         const response = await (await this.#requests).get(address, { timeout: FONT_TIMEOUT, maxRedirects: 2, maxRetries: 1 });
-        if (response.ok()) return { body: await response.body(), type: response.headers()["content-type"] ?? "application/octet-stream" };
+        if (response.ok()) {
+          const file: FontFile = { body: await response.body(), type: response.headers()["content-type"] ?? "application/octet-stream" };
+          await this.#fontCache.set(address, file);
+          return file;
+        }
         this.#log(`Google Fonts answered ${response.status()} for ${new URL(address).pathname}.`);
       } catch (error) {
         if (!this.#closed) this.#log(`Google Fonts could not be reached: ${readable(error)}`);
       }
-      // Not remembered, so the next picture tries again.
-      this.#fonts.delete(address);
       return null;
-    })();
-    this.#fonts.set(address, loading);
+    })().finally(() => {
+      this.#fontsInFlight.delete(address);
+    });
+    this.#fontsInFlight.set(address, loading);
     return loading;
   }
 
@@ -401,7 +518,7 @@ export class Renderer {
 
   async #withPage<T>(run: (page: Page) => Promise<T>): Promise<T> {
     return this.#work(async () => {
-      while (this.#pages >= PARALLEL_PAGES) await new Promise<void>((resolve) => this.#waiting.push(resolve));
+      while (this.#pages >= this.#parallelPages) await new Promise<void>((resolve) => this.#waiting.push(resolve));
       this.#pages += 1;
       let page: Page | undefined;
       try {

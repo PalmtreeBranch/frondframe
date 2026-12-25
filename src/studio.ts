@@ -1,28 +1,23 @@
-import { stat } from "node:fs/promises";
 import { finishEdit, foldScreen } from "./core/finish.ts";
 import { extractJson } from "./core/json.ts";
 import { mergePlan, normalizePlan, type DesignOptions } from "./core/plan.ts";
 import { deviceNoun, detectDevice, findStoreSize, primarySize, type DeviceType, type StoreSize } from "./core/sizes.ts";
 import { FrondFrameError } from "./errors.ts";
-import { listPictures, readPicture, removeInside, writeInside, insidePath, type Picture } from "./files.ts";
+import { listPictures, readPicture, type Picture } from "./files.ts";
 import {
-  chooseFolder,
   DEFAULT_LANGUAGE,
   languageName,
   languageTag,
-  openProject,
-  projectFolder,
   readLanguage,
   readSize,
-  saveProject,
   SCREEN_FOLDER,
   SCREENSHOT_FOLDER,
-  storePictures,
   type Project,
   type ProjectData,
 } from "./project.ts";
 import { Renderer } from "./render.ts";
 import { buildSet, claimNotes, editSize, planNotes, planOf, textsOf, translateSet, translationNotes, type BuiltScreen, type Material, type SetText } from "./set.ts";
+import { FsProjectStore, type ProjectStore } from "./store.ts";
 
 /** Everything that can be done with a set. The MCP server and the command line are both thin layers on top of this. */
 
@@ -67,6 +62,7 @@ const deviceName: Record<DeviceType, string> = { iphone: "iPhone", ipad: "iPad",
 
 /** Some assistants refuse answers over 1 MB, and pictures travel as text that is a third larger. */
 const MODEL_IMAGE_BYTES = 700_000;
+const DEFAULT_MAX_MATERIAL_BYTES = 256 * 1024 * 1024;
 
 /** `03.png`, but not a file somebody else put there. */
 const isScreenFile = (name: string): boolean => /^\d{2}\.png$/.test(name);
@@ -78,15 +74,24 @@ export type StudioOptions = {
   /** Closes the browser after this many milliseconds without work. 0 keeps it open until close(). */
   idleMs?: number;
   renderer?: Renderer;
+  /** Storage backend for projects and rendered outputs. Defaults to `FsProjectStore`. */
+  store?: ProjectStore;
+  /** Maximum cached screenshot bytes kept in memory. Defaults to 256 MB. */
+  maxMaterialBytes?: number;
 };
 
 export class Studio {
   readonly renderer: Renderer;
-  readonly #material = new Map<string, Promise<Material>>();
+  readonly store: ProjectStore;
+  readonly #maxMaterialBytes: number;
+  readonly #material = new Map<string, { promise: Promise<Material>; bytes: number }>();
+  #materialBytes = 0;
   readonly #queues = new Map<string, Promise<unknown>>();
 
-  constructor({ env = process.env, log = () => {}, idleMs = 0, renderer }: StudioOptions = {}) {
+  constructor({ env = process.env, log = () => {}, idleMs = 0, renderer, store, maxMaterialBytes = DEFAULT_MAX_MATERIAL_BYTES }: StudioOptions = {}) {
     this.renderer = renderer ?? new Renderer({ env, log, idleMs });
+    this.store = store ?? new FsProjectStore();
+    this.#maxMaterialBytes = Math.max(1, maxMaterialBytes);
   }
 
   close(): Promise<void> {
@@ -95,9 +100,9 @@ export class Studio {
 
   /** Opens a project and lets no other work on it start before this is done. */
   async within<T>(input: string, run: (project: Project) => Promise<T>, base?: string): Promise<T> {
-    const folder = projectFolder(input, base);
+    const folder = this.store.resolveLocation(input, base);
     const before = this.#queues.get(folder) ?? Promise.resolve();
-    const work = before.catch(() => {}).then(async () => run(await openProject(folder)));
+    const work = before.catch(() => {}).then(async () => run(await this.store.open(folder)));
     this.#queues.set(folder, work);
     try {
       return await work;
@@ -117,7 +122,7 @@ export class Studio {
       throw new FrondFrameError("size_mismatch", `${size.dimensions} is a size for ${deviceName[size.device]}, not for ${deviceName[device]}.`, "Leave the size out, or choose one that belongs to the device.");
     }
     const language = input.language ? readLanguage(input.language) : DEFAULT_LANGUAGE;
-    const folder = await chooseFolder(files[0]!, input.out, input.base);
+    const folder = await this.store.chooseFolder(files[0]!, input.out, input.base);
     const project: Project = {
       folder,
       data: {
@@ -127,14 +132,14 @@ export class Studio {
         device,
         dimensions: size.dimensions,
         options: input.options ?? {},
-        screenshots: await storePictures(folder, pictures),
+        screenshots: await this.store.storePictures(folder, pictures),
         plan: null,
         edits: [],
         translations: {},
         localizedScreenshots: {},
       },
     };
-    await saveProject(project);
+    await this.store.save(project);
     return { project, warnings: pictureNotes(pictures, device, size) };
   }
 
@@ -157,13 +162,15 @@ export class Studio {
     }
     const plan = normalizePlan(source, data.screenshots.length);
     const dropped = data.edits.length > 0 ? ["The set had changes by hand. They belonged to the old plan and are gone."] : [];
+    const languageChanged = written !== data.language && Object.keys(data.translations).some((lang) => lang !== written);
+    const staleTranslations = languageChanged ? ["The source language changed. Review existing translations or translate them again."] : [];
     data.plan = plan;
     data.edits = [];
     data.language = written;
     delete data.translations[written];
     delete data.localizedScreenshots[written];
-    await saveProject(project);
-    return [...planNotes(source, plan), ...dropped];
+    await this.store.save(project);
+    return [...planNotes(source, plan), ...dropped, ...staleTranslations];
   }
 
   /**
@@ -191,7 +198,7 @@ export class Studio {
     if (order) reorder(data, order);
 
     const moved = JSON.stringify(before) !== JSON.stringify(data.plan);
-    await saveProject(project);
+    await this.store.save(project);
     return { notes, stale: moved ? [...new Set(data.edits.map((edit) => edit.screen))].sort((one, other) => one - other) : [] };
   }
 
@@ -225,7 +232,7 @@ export class Studio {
       if (finished.fatal.length > 0) throw new FrondFrameError("device_missing", "The screen lost its device.", "Keep the <ff-device> element. To move or resize it, change its left, top, width or rotate.");
       data.edits = [...others, { screen, dimensions: target.dimensions, html: foldScreen(finished.html).html }].sort((one, other) => one.screen - other.screen);
     }
-    await saveProject(project);
+    await this.store.save(project);
   }
 
   /** The words of the set, each once, with the room a translation has. */
@@ -272,7 +279,7 @@ export class Studio {
       const originals = await this.#materialOf(project);
       const localized = data.screenshots.map((_, index) => data.localizedScreenshots[name]?.[index] ?? null);
       for (const [screen, picture] of pictures) {
-        const stored = await storePictures(folder, [picture], `${SCREENSHOT_FOLDER}/${languageTag(name)}/${String(screen).padStart(2, "0")}`);
+        const stored = await this.store.storePictures(folder, [picture], `${SCREENSHOT_FOLDER}/${languageTag(name)}/${String(screen).padStart(2, "0")}`);
         localized[screen - 1] = stored[0]!;
         if (Math.abs(picture.info.width / picture.info.height / originals[screen - 1]!.aspect - 1) > 0.03) {
           notes.push(`The ${name} screenshot for screen ${screen} has another shape than the original. It gets cropped at the edges.`);
@@ -280,20 +287,27 @@ export class Studio {
       }
       data.localizedScreenshots[name] = localized;
     }
-    await saveProject(project);
+    await this.store.save(project);
     return notes;
+  }
+
+  /** Saves already-rendered screen PNGs into the project's screens/ folder. */
+  async saveDrawing(project: Project, language: string, screens: Array<{ screen: number; png: Uint8Array }>): Promise<DrawnScreen[]> {
+    const { data, folder } = project;
+    const target = language === data.language ? SCREEN_FOLDER : `${SCREEN_FOLDER}/${languageTag(language)}`;
+    const files = await Promise.all(screens.map(({ screen, png }) => this.store.writeOutput(folder, `${target}/${screenFile(screen)}`, png)));
+    await this.store.removeOutputs(folder, target, (name) => isScreenFile(name) && Number(name.slice(0, 2)) > data.screenshots.length);
+    return screens.map((entry, index) => ({ ...entry, file: files[index]! }));
   }
 
   /** Draws the set at the size it was designed at and saves the pictures in the project. */
   async draw(project: Project, { language = project.data.language, only }: DrawInput = {}): Promise<Drawing> {
-    const { data, folder } = project;
+    const { data } = project;
     const size = findStoreSize(data.dimensions)!;
     only?.forEach((screen) => this.#checkScreen(data, screen));
     const { screens, warnings } = await this.render(project, { size, language, only });
-    const target = language === data.language ? SCREEN_FOLDER : `${SCREEN_FOLDER}/${languageTag(language)}`;
-    const files = await Promise.all(screens.map(({ screen, png }) => writeInside(folder, `${target}/${screenFile(screen)}`, png)));
-    await removeInside(folder, target, (name) => isScreenFile(name) && Number(name.slice(0, 2)) > data.screenshots.length);
-    return { size, language, screens: screens.map((entry, index) => ({ ...entry, file: files[index]! })), warnings };
+    const saved = await this.saveDrawing(project, language, screens);
+    return { size, language, screens: saved, warnings };
   }
 
   /** Draws without saving. */
@@ -348,28 +362,61 @@ export class Studio {
 
   async #materialOf({ folder, data }: Project, language = data.language): Promise<Material[]> {
     const names = data.screenshots.map((name, index) => data.localizedScreenshots[language]?.[index] ?? name);
-    return Promise.all(names.map(async (name) => this.#materialFrom(await insidePath(folder, name))));
+    return Promise.all(names.map((name) => this.#materialFrom(folder, name)));
   }
 
-  /** Kept in memory as long as the file stays the same. */
-  async #materialFrom(file: string): Promise<Material> {
-    const details = await stat(file).catch(() => null);
-    const key = `${file}|${details?.mtimeMs}|${details?.size}`;
-    const known = this.#material.get(key);
-    if (known) return known;
-    if (this.#material.size > 60) this.#material.clear();
-    const loading = (async (): Promise<Material> => {
-      const picture = await readPicture(file);
+  /** Kept in memory under a byte budget as long as the asset stays the same. */
+  async #materialFrom(folder: string, relativePath: string): Promise<Material> {
+    const details = this.store.statAsset ? await this.store.statAsset(folder, relativePath) : null;
+    const key = details ? `${folder}|${relativePath}|${details.mtimeMs}|${details.size}` : `${folder}|${relativePath}`;
+    if (details) {
+      const known = this.#material.get(key);
+      if (known) {
+        this.#material.delete(key);
+        this.#material.set(key, known);
+        return known.promise;
+      }
+    }
+    const entry = { promise: Promise.resolve(undefined as unknown as Material), bytes: details?.size ?? 0 };
+    entry.promise = (async (): Promise<Material> => {
+      const picture = await this.store.readAsset(folder, relativePath);
+      const url = `data:image/${picture.info.type};base64,${Buffer.from(picture.bytes).toString("base64")}`;
+      const pixels = await this.renderer.pixels(picture);
+      const size = picture.bytes.length + pixels.data.length + url.length * 2;
+      if (details && this.#material.get(key) === entry) {
+        this.#materialBytes += size - entry.bytes;
+        entry.bytes = size;
+        this.#evictMaterial();
+      }
       return {
         picture,
-        pixels: await this.renderer.pixels(picture),
-        url: `data:image/${picture.info.type};base64,${Buffer.from(picture.bytes).toString("base64")}`,
+        pixels,
+        url,
         aspect: picture.info.width / picture.info.height,
       };
     })();
-    this.#material.set(key, loading);
-    loading.catch(() => this.#material.delete(key));
-    return loading;
+    if (details) {
+      this.#material.set(key, entry);
+      this.#materialBytes += entry.bytes;
+      this.#evictMaterial();
+      entry.promise.catch(() => {
+        if (this.#material.get(key) === entry) {
+          this.#material.delete(key);
+          this.#materialBytes -= entry.bytes;
+        }
+      });
+    }
+    return entry.promise;
+  }
+
+  #evictMaterial(): void {
+    while (this.#material.size > 60 || (this.#materialBytes > this.#maxMaterialBytes && this.#material.size > 1)) {
+      const oldestKey = this.#material.keys().next().value;
+      if (oldestKey === undefined) break;
+      const oldest = this.#material.get(oldestKey)!;
+      this.#material.delete(oldestKey);
+      this.#materialBytes -= oldest.bytes;
+    }
   }
 }
 
