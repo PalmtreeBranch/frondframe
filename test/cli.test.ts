@@ -32,7 +32,7 @@ test("help and version", async () => {
   const help = await call([]);
   assert.equal(help.code, 0);
   const names = [...help.out.matchAll(/^ {2}([a-z-]+) {2,}\S/gm)].map((match) => match[1]!);
-  assert.deepEqual(names, ["mcp", "generate", "edit", "translate", "render", "validate", "sizes", "styles", "layouts", "fonts", "languages", "doctor", "install-browser"]);
+  assert.deepEqual(names, ["mcp", "mcp-config", "init", "generate", "edit", "translate", "render", "preview", "validate", "sizes", "styles", "layouts", "fonts", "languages", "doctor", "install-browser"]);
   for (const name of names) {
     const about = await call([name, "--help"]);
     assert.equal(about.code, 0);
@@ -314,4 +314,48 @@ test("render avoids double-rendering design size and edit --size manages aspect-
   const reset = await call(["edit", "set", "--screen", "1", "--size", "1080x2400", "--reset"], { studio, cwd });
   assert.equal(reset.code, 0, reset.notes);
   assert.deepEqual(JSON.parse(await readFile(file, "utf8")).edits, []);
+});
+
+test("mcp-config prints ready-to-paste snippets for every client", async () => {
+  const all = await call(["mcp-config"]);
+  assert.equal(all.code, 0);
+  for (const label of ["Claude Code", "Claude Desktop", "ChatGPT", "GitHub Copilot", "Cursor", "VS Code", "Antigravity"]) {
+    assert.ok(all.out.includes(label), `missing ${label}`);
+  }
+  const remote = await call(["mcp-config", "antigravity", "--http", "https://ff.example/mcp"]);
+  assert.equal(remote.code, 0);
+  assert.match(remote.out, /"serverUrl": "https:\/\/ff\.example\/mcp"/);
+  assert.match(remote.out, /Bearer \$\{FRONDFRAME_MCP_TOKEN\}/);
+  assert.equal((await call(["mcp-config", "unknown-client"])).code, 2);
+  assert.equal((await call(["mcp-config", "cursor", "--http", "ftp://bad"])).code, 2);
+});
+
+test("init creates a valid project with no API key and preview writes PNG and HTML galleries", async (t) => {
+  const studio = await studioFor(t);
+  if (!studio) return;
+  const cwd = await tempFolder(t);
+  await cp(SHOTS, path.join(cwd, "shots"), { recursive: true });
+  const initRes = await call(["init", "shots", "--style", "glass", "--brief", "Plant care"], { studio, cwd });
+  assert.equal(initRes.code, 0, initRes.notes);
+  const project = path.join(cwd, "shots/frondframe");
+  const manifest = JSON.parse(await readFile(path.join(project, "frondframe.json"), "utf8"));
+  assert.equal(manifest.plan.finish, "glass");
+  assert.equal(manifest.plan.screens.length, 3);
+  assert.equal(manifest.plan.screens[0].headline, "Today");
+
+  const valid = await call(["validate", project, "--strict"], { studio, cwd });
+  assert.equal(valid.code, 0, valid.notes);
+
+  const pngRes = await call(["preview", project, "--width", "240"], { studio, cwd });
+  assert.equal(pngRes.code, 0, pngRes.notes);
+  const pngFile = path.join(project, "preview.png");
+  assert.ok(existsSync(pngFile));
+  const { readImageInfo } = await import("../src/core/png.ts");
+  assert.equal(readImageInfo(await readFile(pngFile))?.type, "png");
+
+  const htmlRes = await call(["preview", project, "--html"], { studio, cwd });
+  assert.equal(htmlRes.code, 0, htmlRes.notes);
+  const html = await readFile(path.join(project, "preview.html"), "utf8");
+  assert.match(html, /data:image\/png;base64,/);
+  assert.match(html, /Today/);
 });

@@ -146,7 +146,8 @@ export const openProject = async (input: string, base?: string): Promise<Project
   }
   if (details.size > MAX_PROJECT_BYTES) throw new FrondFrameError("project_invalid", `${file} is too large to be a project.`, "Go back to an earlier version of it.");
   const data = parseProject(await readFile(file, "utf8"), file);
-  for (const name of [...data.screenshots, ...Object.values(data.localizedScreenshots).flat()]) if (name) await insidePath(folder, name);
+  const fontFiles = [data.plan?.fonts.displayFile, data.plan?.fonts.textFile].filter((value): value is string => Boolean(value));
+  for (const name of [...data.screenshots, ...Object.values(data.localizedScreenshots).flat(), ...fontFiles]) if (name) await insidePath(folder, name);
   return { folder, data };
 };
 

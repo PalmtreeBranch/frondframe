@@ -280,3 +280,20 @@ test("font caches persist to disk and bound memory entries", async (t) => {
   assert.equal(loaded?.body.toString(), "@font-face{}");
   assert.equal(loaded?.type, "text/css; charset=utf-8");
 });
+
+test("sheet supports PNG output and render accepts inline custom fonts", async (t) => {
+  const studio = await studioFor(t);
+  if (!studio) return;
+  const shot = await picture(400, 800, [20, 40, 80], []);
+  const sheetPng = await studio.renderer.sheet([shot.bytes, shot.bytes], { width: 160, gap: 10, format: "png" });
+  assert.deepEqual(readImageInfo(sheetPng), { type: "png", width: 330, height: 320, alpha: true });
+
+  // Custom local font CSS is injected and allowed by CSP font-src data:
+  const rendered = await studio.renderer.render({
+    html: `<div style="width:300px;height:200px;background:#fff;font-family:'BrandLocal',sans-serif">Hello</div>`,
+    width: 300,
+    height: 200,
+    customFonts: [{ family: "BrandLocal", bytes: new Uint8Array([0x77, 0x4f, 0x46, 0x32]), format: "woff2" }],
+  });
+  assert.deepEqual(readImageInfo(rendered.png), { type: "png", width: 300, height: 200, alpha: false });
+});

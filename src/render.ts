@@ -125,6 +125,8 @@ export type RendererOptions = {
   launch?: (options: LaunchOptions) => Promise<Browser>;
 };
 
+export type CustomFont = { family: string; bytes: Uint8Array; format: "woff2" | "truetype" | "opentype" };
+
 export type RenderJob = {
   html: string;
   /** Size of the file. */
@@ -135,12 +137,14 @@ export type RenderJob = {
   canvasHeight?: number;
   scale?: number;
   locale?: string | null;
+  /** Local brand font files inlined as base64 @font-face rules (works 100% offline). */
+  customFonts?: CustomFont[];
 };
 
 export type Rendered = { png: Uint8Array; width: number; height: number; report: ReadyReport };
 
 export type JpegOptions = { maxWidth: number; maxHeight: number; quality?: number; maxBytes?: number };
-export type SheetOptions = { width?: number; gap?: number; maxBytes?: number };
+export type SheetOptions = { width?: number; gap?: number; maxBytes?: number; format?: "jpeg" | "png" };
 
 const PARALLEL_PAGES = 3;
 const PAGE_TIMEOUT = 60_000;
@@ -171,6 +175,18 @@ export const proxyFromEnv = (env: NodeJS.ProcessEnv): { server: string; username
 
 const POLICY_MARK = "<!--ff-policy-->";
 
+const fontMime: Record<CustomFont["format"], string> = { woff2: "font/woff2", truetype: "font/ttf", opentype: "font/otf" };
+
+const buildCustomFontCss = (fonts: CustomFont[]): string => {
+  if (fonts.length === 0) return "";
+  const rules = fonts.map(({ family, bytes, format }) => {
+    const safeFamily = family.replace(/["'\\\r\n]/g, "");
+    const b64 = Buffer.from(bytes).toString("base64");
+    return `@font-face{font-family:"${safeFamily}";src:url("data:${fontMime[format]};base64,${b64}") format("${format}");font-weight:100 900;font-style:normal;font-display:block}`;
+  });
+  return `<style>${rules.join("")}</style>`;
+};
+
 /** Allows our own script by its hash and nothing else, in case anything slips through the sanitizer. */
 const lockDown = (document: string): string => {
   const own = [...document.matchAll(/<script>([\s\S]*?)<\/script>/g)].at(-1)?.[1] ?? "";
@@ -178,7 +194,7 @@ const lockDown = (document: string): string => {
     "default-src 'none'",
     "img-src data:",
     "style-src 'unsafe-inline' https://fonts.googleapis.com",
-    "font-src https://fonts.gstatic.com",
+    "font-src data: https://fonts.gstatic.com",
     `script-src 'sha256-${createHash("sha256").update(own).digest("base64")}'`,
     "base-uri 'none'",
     "form-action 'none'",
@@ -293,12 +309,13 @@ export class Renderer {
   }
 
   async render(job: RenderJob): Promise<Rendered> {
-    const { html, width, height, canvasWidth = width, canvasHeight = height, scale = 1, locale } = job;
+    const { html, width, height, canvasWidth = width, canvasHeight = height, scale = 1, locale, customFonts = [] } = job;
     return this.#withPage(async (page) => {
       const failures: string[] = [];
       page.on("pageerror", (error) => failures.push(error.message));
       await page.setViewportSize({ width, height });
-      const document = buildScreenDocument({ html, width: canvasWidth, height: canvasHeight, scale, locale, tailwindUrl: null, head: POLICY_MARK });
+      const head = `${buildCustomFontCss(customFonts)}${POLICY_MARK}`;
+      const document = buildScreenDocument({ html, width: canvasWidth, height: canvasHeight, scale, locale, tailwindUrl: null, head });
       await page.setContent(lockDown(document), { waitUntil: "domcontentloaded", timeout: PAGE_TIMEOUT });
       const report = await page.evaluate(
         (limit) =>
@@ -353,14 +370,14 @@ export class Renderer {
 
   /** A smaller JPEG of a picture, on white. */
   async jpeg(picture: ImageBytes, { maxWidth, maxHeight, quality = 0.82, maxBytes = Number.MAX_SAFE_INTEGER }: JpegOptions): Promise<Buffer> {
-    return this.#collage([dataUrl(picture)], { maxWidth, maxHeight, gap: 0, quality, maxBytes });
+    return this.#collage([dataUrl(picture)], { maxWidth, maxHeight, gap: 0, quality, maxBytes, format: "jpeg" });
   }
 
-  /** Finished screens side by side in one JPEG, the way they stand next to each other in a store. */
-  async sheet(pictures: Uint8Array[], { width = 400, gap = 14, maxBytes = 260_000 }: SheetOptions = {}): Promise<Buffer> {
+  /** Finished screens side by side in one JPEG or PNG, the way they stand next to each other in a store. */
+  async sheet(pictures: Uint8Array[], { width = 400, gap = 14, maxBytes = 260_000, format = "jpeg" }: SheetOptions = {}): Promise<Buffer> {
     return this.#collage(
       pictures.map((bytes) => dataUrl({ bytes, info: { type: "png" } })),
-      { maxWidth: width, maxHeight: 4000, gap, quality: 0.84, maxBytes }
+      { maxWidth: width, maxHeight: 4000, gap, quality: 0.84, maxBytes, format }
     );
   }
 
@@ -384,10 +401,10 @@ export class Renderer {
     await open?.then(({ found }) => found.browser.close()).catch(() => {});
   }
 
-  async #collage(urls: string[], options: { maxWidth: number; maxHeight: number; gap: number; quality: number; maxBytes: number }): Promise<Buffer> {
+  async #collage(urls: string[], options: { maxWidth: number; maxHeight: number; gap: number; quality: number; maxBytes: number; format: "jpeg" | "png" }): Promise<Buffer> {
     const base64 = await this.#withTools((page) =>
       page.evaluate(
-        async ({ urls, maxWidth, maxHeight, gap, quality, maxBytes }) => {
+        async ({ urls, maxWidth, maxHeight, gap, quality, maxBytes, format }) => {
           const images = await Promise.all(
             urls.map(async (url) => {
               const image = new Image();
@@ -411,9 +428,12 @@ export class Renderer {
             context.drawImage(small, left, 0);
             left += width + gap;
           }
-          let blob = await canvas.convertToBlob({ type: "image/jpeg", quality });
-          for (let lower = quality - 0.1; blob.size > maxBytes && lower > 0.3; lower -= 0.1) {
-            blob = await canvas.convertToBlob({ type: "image/jpeg", quality: lower });
+          const mime = format === "png" ? "image/png" : "image/jpeg";
+          let blob = await canvas.convertToBlob({ type: mime, ...(format === "jpeg" ? { quality } : {}) });
+          if (format === "jpeg") {
+            for (let lower = quality - 0.1; blob.size > maxBytes && lower > 0.3; lower -= 0.1) {
+              blob = await canvas.convertToBlob({ type: mime, quality: lower });
+            }
           }
           const bytes = new Uint8Array(await blob.arrayBuffer());
           let text = "";

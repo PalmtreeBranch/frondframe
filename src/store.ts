@@ -19,6 +19,8 @@ export interface ProjectStore {
   storePictures(folder: string, pictures: Picture[], subfolder?: string): Promise<string[]>;
   /** Reads a stored screenshot asset by its relative key inside the project. */
   readAsset(folder: string, relativePath: string): Promise<Picture>;
+  /** Reads a raw binary asset (such as a custom .woff2/.ttf/.otf font) inside the project. */
+  readBytes?(folder: string, relativePath: string): Promise<Uint8Array>;
   /** Returns cache metadata for a stored asset, if supported. */
   statAsset?(folder: string, relativePath: string): Promise<{ mtimeMs: number; size: number } | null>;
   /** Writes a rendered screen PNG inside the project and returns its path or URI. */
@@ -26,6 +28,8 @@ export interface ProjectStore {
   /** Removes stale rendered outputs inside `subfolder` matching `matches`. */
   removeOutputs(folder: string, subfolder: string, matches: (name: string) => boolean): Promise<void>;
 }
+
+const MAX_FONT_BYTES = 8 * 1024 * 1024;
 
 /** Default local-filesystem ProjectStore backed by `project.ts` and `files.ts`. */
 export class FsProjectStore implements ProjectStore {
@@ -51,6 +55,15 @@ export class FsProjectStore implements ProjectStore {
 
   async readAsset(folder: string, relativePath: string): Promise<Picture> {
     return readPicture(await insidePath(folder, relativePath));
+  }
+
+  async readBytes(folder: string, relativePath: string): Promise<Uint8Array> {
+    const file = await insidePath(folder, relativePath);
+    const details = await stat(file).catch(() => null);
+    if (!details?.isFile()) throw new Error(`File not found: ${relativePath}`);
+    if (details.size > MAX_FONT_BYTES) throw new Error(`Asset too large: ${relativePath}`);
+    const { readFile } = await import("node:fs/promises");
+    return readFile(file);
   }
 
   async statAsset(folder: string, relativePath: string): Promise<{ mtimeMs: number; size: number } | null> {

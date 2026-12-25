@@ -223,3 +223,15 @@ test("Studio works with an in-memory ProjectStore without writing to disk", asyn
   assert.equal(saved[0]!.file, "mem://app/screens/01.png");
   assert.deepEqual(outputs.get("mem://app/screens/01.png"), new Uint8Array([1, 2, 3]));
 });
+
+test("custom local font paths stay inside the project folder", async (t) => {
+  const folder = await tempFolder(t);
+  const set = path.join(folder, "set");
+  await cp(EXAMPLE, set, { recursive: true });
+  const file = path.join(set, "frondframe.json");
+  const data = JSON.parse(await readFile(file, "utf8"));
+  data.plan.fonts.display = "BrandSans";
+  data.plan.fonts.displayFile = "../../etc/brand.woff2";
+  await writeFile(file, JSON.stringify(data));
+  await assert.rejects(openProject(set), failsWith("outside_folder"));
+});

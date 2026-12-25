@@ -41,7 +41,7 @@ export type ScreenPlan = {
 
 export type SetPlan = {
   concept: string;
-  fonts: { display: string; text: string };
+  fonts: { display: string; text: string; displayFile?: string; textFile?: string };
   type: { weight: number; case: "sentence" | "upper"; align: "left" | "center"; emphasis: Emphasis };
   /** Factors on top of the sizes a layout picks. 1 changes nothing. */
   size: { headline: number; device: number };
@@ -192,6 +192,20 @@ export const normalizePlan = (input: unknown, screenCount: number, options: Desi
   const display = findFont(fonts.display) ?? findFont(DEFAULT_DISPLAY_FONT)!;
   const requestedText = findFont(fonts.text);
   const body = requestedText?.text ? requestedText : findFont(display.text ? display.family : DEFAULT_TEXT_FONT)!;
+  const fontFile = (value: unknown): string | undefined => {
+    if (typeof value !== "string") return undefined;
+    const trimmed = value.trim();
+    return trimmed && trimmed.length <= 300 && /\.(?:woff2|ttf|otf)$/i.test(trimmed) ? trimmed : undefined;
+  };
+  const customFamily = (value: unknown, fallback: string): string => {
+    if (typeof value !== "string") return fallback;
+    const cleaned = value.replace(/["'\\\r\n;{}]/g, "").trim().slice(0, 80);
+    return cleaned || fallback;
+  };
+  const displayFile = fontFile(fonts.displayFile);
+  const textFile = fontFile(fonts.textFile);
+  const displayName = displayFile ? customFamily(fonts.display, display.family) : display.family;
+  const textName = textFile ? customFamily(fonts.text, body.family) : body.family;
 
   const paper = normalizeHex(colors.paper, DEFAULT_PALETTE.paper);
   const deep = normalizeHex(colors.deep, DEFAULT_PALETTE.deep);
@@ -206,7 +220,12 @@ export const normalizePlan = (input: unknown, screenCount: number, options: Desi
   return applyOptions(
     {
       concept: text(source.concept, 400),
-      fonts: { display: display.family, text: body.family },
+      fonts: {
+        display: displayName,
+        text: textName,
+        ...(displayFile ? { displayFile } : {}),
+        ...(textFile ? { textFile } : {}),
+      },
       type: {
         weight: Math.round(number(type.weight, display.weights[0], display.weights[1], Math.min(700, display.weights[1])) / 100) * 100,
         case: oneOf(type.case, ["sentence", "upper"] as const, "sentence"),

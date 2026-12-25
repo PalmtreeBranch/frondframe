@@ -315,9 +315,19 @@ export class Studio {
     const { data } = project;
     const built = await this.#built(project, size, language);
     const chosen = built.screens.filter((screen) => !only || only.includes(screen.screen));
+    const customFonts = await this.#customFonts(project);
     const results = await Promise.all(
       chosen.map(({ html, canvasWidth, canvasHeight, scale }) =>
-        this.renderer.render({ html, width: size.width, height: size.height, canvasWidth, canvasHeight, scale, locale: language === DEFAULT_LANGUAGE ? null : language })
+        this.renderer.render({
+          html,
+          width: size.width,
+          height: size.height,
+          canvasWidth,
+          canvasHeight,
+          scale,
+          locale: language === DEFAULT_LANGUAGE ? null : language,
+          ...(customFonts.length > 0 ? { customFonts } : {}),
+        })
       )
     );
     const warnings = [...built.warnings];
@@ -332,6 +342,28 @@ export class Studio {
     });
     if (language === data.language) warnings.push(...claimNotes(chosen, data.brief));
     return { screens: results.map(({ png }, index) => ({ screen: chosen[index]!.screen, png })), warnings };
+  }
+
+  async #customFonts(project: Project) {
+    const fonts = project.data.plan?.fonts;
+    if (!fonts || !this.store.readBytes) return [];
+    const formatFor = (file: string): "woff2" | "truetype" | "opentype" =>
+      /\.woff2$/i.test(file) ? "woff2" : /\.otf$/i.test(file) ? "opentype" : "truetype";
+    const candidates: Array<[string, string | undefined]> = [
+      [fonts.display, fonts.displayFile],
+      [fonts.text, fonts.textFile],
+    ];
+    const loaded: Array<{ family: string; bytes: Uint8Array; format: "woff2" | "truetype" | "opentype" }> = [];
+    const seen = new Set<string>();
+    for (const [family, file] of candidates) {
+      if (!file) continue;
+      const key = `${family}|${file}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const bytes = await this.store.readBytes(project.folder, file);
+      loaded.push({ family, bytes, format: formatFor(file) });
+    }
+    return loaded;
   }
 
   #checkScreen(data: ProjectData, screen: number): void {
