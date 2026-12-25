@@ -126,7 +126,28 @@ The assistant looks at your screenshots, writes a plan and gets a preview back. 
 
 Give it paths. Pictures pasted into the chat never reach the server.
 
-In Claude Code, `/frondframe:store_screenshots` starts the whole thing.
+`frondframe mcp-config all` prints ready-to-paste settings for Claude Desktop, Claude Code, ChatGPT, GitHub Copilot, Cursor, VS Code, and Antigravity.
+
+To run over Streamable HTTP instead of stdio:
+
+```bash
+frondframe mcp --http --port 3847
+# For remote access, a Bearer token is required:
+frondframe mcp --http --host 0.0.0.0 --token "$FRONDFRAME_MCP_TOKEN"
+```
+
+The MCP server exposes catalog resources (`frondframe://catalog/styles`, `sizes`, `locales`, `fonts`), prompts (`store_screenshots`, `localize_screenshots`, `audit_store_set`, `refresh_style`), and full tool annotations.
+
+Additional CLI commands:
+
+```bash
+frondframe init my-shots --style editorial     # starter frondframe.json, no API key
+frondframe validate my-shots/frondframe        # fast CI check, no browser
+frondframe preview my-shots/frondframe         # side-by-side preview.png (or --html)
+frondframe render my-shots/frondframe --format jpeg --quality 88
+```
+
+Custom local brand fonts (`.woff2`, `.ttf`, `.otf`) can be placed inside the project folder and referenced via `plan.fonts.displayFile` / `plan.fonts.textFile` for 100% offline rendering.
 
 Everything about a set is in one folder, called `frondframe` and placed next to your screenshots unless you name another:
 
