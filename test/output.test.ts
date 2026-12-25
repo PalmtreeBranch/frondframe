@@ -128,3 +128,23 @@ test("JPEG EXIF orientation swaps dimensions for rotated portrait images", () =>
   const jpeg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe1]), app1Len, exifPayload, sof0, Buffer.from([0xff, 0xd9])]);
   assert.deepEqual(readImageInfo(jpeg), { type: "jpeg", width: 1000, height: 2000, alpha: false });
 });
+
+test("adaptive 5-filter PNG encoding round-trips diagonal gradients exactly", async () => {
+  const width = 48, height = 32;
+  const rgba = new Uint8Array(width * height * 4);
+  for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) {
+      const i = (y * width + x) * 4;
+      rgba[i] = (x * 5 + y * 3) & 255;
+      rgba[i + 1] = (x * 2 + y * 7) & 255;
+      rgba[i + 2] = (x * 3 + y * 4) & 255;
+      rgba[i + 3] = 255;
+    }
+  }
+  const png = await encodeRgbPng(rgba, width, height);
+  const decoded = decode(png);
+  assert.deepEqual([decoded.width, decoded.height], [width, height]);
+  for (let i = 0; i < width * height; i += 1) {
+    assert.deepEqual([...decoded.rgb.subarray(i * 3, i * 3 + 3)], [...rgba.subarray(i * 4, i * 4 + 3)]);
+  }
+});

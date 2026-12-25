@@ -14,12 +14,17 @@ import type { Studio } from "./studio.ts";
  *   metadata/android/<locale>/images/phoneScreenshots/      supply, Google Play
  */
 
+export type ExportFormat = "png" | "jpeg";
 export type RenderedGroup = { store: Store; language: string; size: StoreSize; screens: Array<{ screen: number; png: Uint8Array }>; warnings: string[] };
 export type ExportInput = {
   sizes?: string[];
   languages?: string[];
   out?: string;
   base?: string;
+  /** Output image format. Defaults to "png". Use "jpeg" to keep large photographic sets under store caps. */
+  format?: ExportFormat;
+  /** JPEG quality from 1 to 100 (default: 88). Ignored for PNG. */
+  quality?: number;
   onStep?: (message: string, done: number, total: number) => void;
   onRendered?: (group: RenderedGroup) => Promise<void> | void;
 };
@@ -52,17 +57,20 @@ const foldersFor = (size: StoreSize, locale: string): string[] => {
 /** Which lists of a store a size is for. Two sizes with the same answer would be uploaded into the same list. */
 const listOf = (size: StoreSize): string => (size.store === "app-store" ? size.label : size.device);
 
-const fileName = (size: StoreSize, screen: number): string => `${size.id}_${String(screen).padStart(2, "0")}.png`;
+const fileName = (size: StoreSize, screen: number, format: ExportFormat): string =>
+  `${size.id}_${String(screen).padStart(2, "0")}.${format === "jpeg" ? "jpg" : "png"}`;
 
 /** Files of ours for the same list. Whatever else is in the folder is left alone. */
 const isOwnFile = (name: string, size: StoreSize): boolean => {
-  const id = /^(.+)_\d{2}\.png$/.exec(name)?.[1];
+  const id = /^(.+)_\d{2}\.(?:png|jpg)$/i.exec(name)?.[1];
   const other = id ? STORE_SIZES.find((entry) => entry.id === id) : undefined;
   return other !== undefined && listOf(other) === listOf(size);
 };
 
 export const exportSet = async (studio: Studio, project: Project, input: ExportInput = {}): Promise<ExportResult> => {
   const { data } = project;
+  const format: ExportFormat = input.format === "jpeg" ? "jpeg" : "png";
+  const quality = Math.min(100, Math.max(1, Math.round(input.quality ?? 88))) / 100;
   const sizes = input.sizes?.length ? [...new Map(input.sizes.map((size) => [readSize(size).id, readSize(size)])).values()] : defaultSizes(data);
   const foreign = sizes.find((size) => size.device !== data.device);
   if (foreign) {
@@ -110,13 +118,26 @@ export const exportSet = async (studio: Studio, project: Project, input: ExportI
     const drawn = await studio.render(project, { size, language, only });
     await input.onRendered?.({ store: size.store, language, size, screens: drawn.screens, warnings: drawn.warnings });
     drawn.warnings.forEach((warning) => warnings.add(languages.length > 1 && language !== data.language ? `${language}: ${warning}` : warning));
-    for (const { screen, png } of drawn.screens) {
-      if (size.store === "google-play" && png.length > GOOGLE_PLAY_BYTES) warnings.add(`Screen ${screen} at ${size.dimensions} is larger than the 8 MB that Google Play allows. Use a plainer screenshot.`);
+    const encoded =
+      format === "jpeg"
+        ? await Promise.all(
+            drawn.screens.map(async ({ screen, png }) => ({
+              screen,
+              bytes: await studio.renderer.jpeg({ bytes: png, info: { type: "png" } }, { maxWidth: size.width, maxHeight: size.height, quality }),
+            }))
+          )
+        : drawn.screens.map(({ screen, png }) => ({ screen, bytes: png }));
+    for (const { screen, bytes } of encoded) {
+      if (size.store === "google-play" && bytes.length > GOOGLE_PLAY_BYTES) {
+        warnings.add(
+          `Screen ${screen} at ${size.dimensions} is larger than the 8 MB that Google Play allows.${format === "png" ? " Try --format jpeg or a plainer screenshot." : " Try a lower --quality or a plainer screenshot."}`
+        );
+      }
     }
     for (const folder of foldersFor(size, locale)) {
-      const names = drawn.screens.map(({ screen }) => fileName(size, screen));
+      const names = encoded.map(({ screen }) => fileName(size, screen, format));
       await removeInside(root, folder, (name) => isOwnFile(name, size) && !names.includes(name));
-      const files = await Promise.all(drawn.screens.map(({ png }, index) => writeInside(root, `${folder}/${names[index]}`, png)));
+      const files = await Promise.all(encoded.map(({ bytes }, index) => writeInside(root, `${folder}/${names[index]}`, bytes)));
       groups.push({ store: size.store, language, size, folder: path.join(root, folder), files });
     }
   }

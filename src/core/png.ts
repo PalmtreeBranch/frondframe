@@ -55,8 +55,11 @@ export const encodeRgbPng = async (
   const raw = new Uint8Array((stride + 1) * height);
   let previous = new Uint8Array(stride);
   let current = new Uint8Array(stride);
-  const up = new Uint8Array(stride);
+  const none = new Uint8Array(stride);
   const sub = new Uint8Array(stride);
+  const up = new Uint8Array(stride);
+  const avg = new Uint8Array(stride);
+  const paeth = new Uint8Array(stride);
 
   for (let y = 0; y < height; y += 1) {
     let source = y * width * 4;
@@ -74,20 +77,53 @@ export const encodeRgbPng = async (
       }
       source += 4;
     }
+    let noneCost = 0;
     let subCost = 0;
     let upCost = 0;
+    let avgCost = 0;
+    let paethCost = 0;
+    const sad = (v: number) => (v < 128 ? v : 256 - v);
     for (let x = 0; x < stride; x += 1) {
       const value = current[x]!;
-      const left = (value - (x >= 3 ? current[x - 3]! : 0)) & 0xff;
-      const above = (value - previous[x]!) & 0xff;
-      sub[x] = left;
-      up[x] = above;
-      subCost += left < 128 ? left : 256 - left;
-      upCost += above < 128 ? above : 256 - above;
+      const left = x >= 3 ? current[x - 3]! : 0;
+      const above = previous[x]!;
+      const corner = x >= 3 ? previous[x - 3]! : 0;
+
+      none[x] = value;
+      noneCost += sad(value);
+
+      const fSub = (value - left) & 0xff;
+      sub[x] = fSub;
+      subCost += sad(fSub);
+
+      const fUp = (value - above) & 0xff;
+      up[x] = fUp;
+      upCost += sad(fUp);
+
+      const fAvg = (value - ((left + above) >> 1)) & 0xff;
+      avg[x] = fAvg;
+      avgCost += sad(fAvg);
+
+      const p = left + above - corner;
+      const pa = Math.abs(p - left);
+      const pb = Math.abs(p - above);
+      const pc = Math.abs(p - corner);
+      const pred = pa <= pb && pa <= pc ? left : pb <= pc ? above : corner;
+      const fPaeth = (value - pred) & 0xff;
+      paeth[x] = fPaeth;
+      paethCost += sad(fPaeth);
     }
+    let filterType = 0;
+    let bestCost = noneCost;
+    let bestRow = none;
+    if (subCost < bestCost) [filterType, bestCost, bestRow] = [1, subCost, sub];
+    if (upCost < bestCost) [filterType, bestCost, bestRow] = [2, upCost, up];
+    if (avgCost < bestCost) [filterType, bestCost, bestRow] = [3, avgCost, avg];
+    if (paethCost < bestCost) [filterType, bestCost, bestRow] = [4, paethCost, paeth];
+
     const offset = y * (stride + 1);
-    raw[offset] = upCost <= subCost ? 2 : 1;
-    raw.set(upCost <= subCost ? up : sub, offset + 1);
+    raw[offset] = filterType;
+    raw.set(bestRow, offset + 1);
     [previous, current] = [current, previous];
   }
 
